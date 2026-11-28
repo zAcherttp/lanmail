@@ -32,7 +32,9 @@ describe("Mailbox", () => {
         const mailbox = yield* Mailbox
         const sent = yield* mailbox.send({ from: "alice", to: "bob", text: "hello", thread: "t" })
         assert.deepStrictEqual(yield* mailbox.peek("bob"), [sent])
-        assert.deepStrictEqual(yield* mailbox.read("bob"), [sent])
+        const read = yield* mailbox.read("bob")
+        assert.deepStrictEqual(read.map((m) => [m.id, m.text, m.thread]), [[sent.id, "hello", "t"]])
+        assert.isString(read[0]!.read_at)
         assert.deepStrictEqual(yield* mailbox.read("bob"), [])
         const fs = yield* FileSystem.FileSystem
         const path = yield* Path.Path

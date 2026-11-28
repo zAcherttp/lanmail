@@ -1,11 +1,38 @@
-import { randomBytes } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
+import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { Array as Arr, Config, PlatformError, Context, DateTime, Duration, Effect, FileSystem, Layer, Option, Path, Ref, Schedule, Schema, Stream } from "effect"
-import { BoxName, Message, parse, render } from "./Message.ts"
+import { dirname, join, resolve } from "node:path"
+import { Array as Arr, Config, Context, DateTime, Duration, Effect, FileSystem, Layer, Option, Path, PlatformError, Ref, Schedule, Schema, Stream } from "effect"
+import { type Attachment, BoxName, Message, isExpired, parse, recipients, render, subjectOf } from "./Message.ts"
 
 export class MailError extends Schema.TaggedError<MailError>()("MailError", {
   message: Schema.String
 }) {}
+
+/**
+ * A project opts in by naming its mail root in .agent-mail.json, found in the working folder or any parent:
+ * {"root": "../lanes/mail", "box": "lane-a"}. A relative root is resolved against the file's folder.
+ */
+export const findProjectFile = (start: string): { readonly root?: string; readonly box?: string } | undefined => {
+  let dir = resolve(start)
+  for (;;) {
+    const candidate = join(dir, ".agent-mail.json")
+    if (existsSync(candidate)) {
+      try {
+        const parsed = JSON.parse(readFileSync(candidate, "utf8")) as { root?: unknown; box?: unknown }
+        return {
+          ...(typeof parsed.root === "string" && parsed.root ? { root: resolve(dir, parsed.root) } : {}),
+          ...(typeof parsed.box === "string" && parsed.box ? { box: parsed.box } : {})
+        }
+      } catch {
+        return undefined
+      }
+    }
+    const parent = dirname(dir)
+    if (parent === dir) return undefined
+    dir = parent
+  }
+}
 
 /** Where the mail lives and, for a running agent, which box is its own. */
 export class MailConfig extends Context.Service<MailConfig, {
@@ -15,8 +42,10 @@ export class MailConfig extends Context.Service<MailConfig, {
   readonly box: Option.Option<string>
   /** Poll interval for wait/tail, as a fallback for file events that Windows can miss. */
   readonly pollInterval: Duration.Duration
+  /** Where the root came from. Only a named root (not "default") opts a project in to the shared wake server. */
+  readonly rootSource: "flag" | "env" | "file" | "default"
 }>()("agent-mail/MailConfig") {
-  /** Reads AGENT_MAIL_ROOT (default ~/.agent-mail), AGENT_MAIL_BOX and AGENT_MAIL_POLL_MS. */
+  /** Root: --root, else AGENT_MAIL_ROOT, else .agent-mail.json, else ~/.agent-mail. Box: --box, AGENT_MAIL_BOX, .agent-mail.json. */
   static readonly fromEnv = (overrides: { readonly root?: Option.Option<string>; readonly box?: Option.Option<string> } = {}) =>
     Layer.effect(
       MailConfig,
@@ -25,14 +54,26 @@ export class MailConfig extends Context.Service<MailConfig, {
         const envBox = yield* Config.option(Config.String("AGENT_MAIL_BOX"))
         const pollMs = yield* Config.withDefault(Config.Int("AGENT_MAIL_POLL_MS"), 500)
         const path = yield* Path.Path
-        const root = Option.orElse(overrides.root ?? Option.none(), () => envRoot).pipe(
-          Option.filter((r) => r.length > 0),
-          Option.getOrElse(() => path.join(homedir(), ".agent-mail"))
-        )
+        const nonEmpty = (o: Option.Option<string>) => Option.filter(o, (s) => s.length > 0)
+        const projectFile = findProjectFile(process.cwd())
+        const flagRoot = nonEmpty(overrides.root ?? Option.none())
+        const env = nonEmpty(envRoot)
+        const fileRoot = Option.fromNullishOr(projectFile?.root)
+        const [root, rootSource] = Option.isSome(flagRoot)
+          ? [flagRoot.value, "flag" as const]
+          : Option.isSome(env)
+          ? [env.value, "env" as const]
+          : Option.isSome(fileRoot)
+          ? [fileRoot.value, "file" as const]
+          : [path.join(homedir(), ".agent-mail"), "default" as const]
         return MailConfig.of({
           root: path.resolve(root),
-          box: Option.orElse(overrides.box ?? Option.none(), () => envBox).pipe(Option.filter((b) => b.length > 0)),
-          pollInterval: Duration.millis(pollMs)
+          box: nonEmpty(overrides.box ?? Option.none()).pipe(
+            Option.orElse(() => nonEmpty(envBox)),
+            Option.orElse(() => Option.fromNullishOr(projectFile?.box))
+          ),
+          pollInterval: Duration.millis(pollMs),
+          rootSource
         })
       }).pipe(Effect.mapError((error) => new MailError({ message: String(error) })))
     )
@@ -41,25 +82,47 @@ export class MailConfig extends Context.Service<MailConfig, {
     Layer.succeed(MailConfig, MailConfig.of({
       root: options.root,
       box: Option.fromNullishOr(options.box),
-      pollInterval: Duration.fromInputUnsafe(options.pollInterval ?? 500)
+      pollInterval: Duration.fromInputUnsafe(options.pollInterval ?? 500),
+      rootSource: "flag"
     }))
 }
 
 export interface SendOptions {
   readonly from: string
-  readonly to: string
+  /** One box or several; every box in to and cc gets a copy with the same id. */
+  readonly to: string | ReadonlyArray<string>
+  readonly cc?: ReadonlyArray<string> | undefined
   readonly text: string
+  readonly subject?: string | undefined
   readonly thread?: string | undefined
+  readonly in_reply_to?: string | undefined
+  readonly references?: ReadonlyArray<string> | undefined
+  readonly reply_to?: string | undefined
+  readonly priority?: "urgent" | "normal" | undefined
+  readonly kind?: "ack" | "message" | undefined
+  readonly receipt?: "read" | undefined
+  /** ISO 8601, or a duration from now such as "10m", "2h", "30s". */
+  readonly expires?: string | undefined
+  /** Paths of files to reference (size and sha256 are recorded; the file is not copied). */
+  readonly attach?: ReadonlyArray<string> | undefined
+  /** Tool-filled origin trace (see Origin.ts). */
+  readonly origin?: Readonly<Record<string, string>> | undefined
 }
 
 export interface BoxInfo {
   readonly box: string
   readonly unread: number
+  /** When the oldest unread message landed (file time on this machine, epoch ms). */
+  readonly oldestUnreadAt?: number | undefined
+  /** Messages that expired before anyone read them (in <box>/expired/). */
+  readonly expired?: number | undefined
 }
 
 const decodeBox = Schema.decodeUnknownEffect(BoxName)
 
 const READ_DIR = "read"
+const EXPIRED_DIR = "expired"
+const MESSAGE_EXT = ".md"
 const STALE_CLAIM_MS = 30_000
 
 const isAlreadyExists = (error: PlatformError.PlatformError) =>
@@ -67,7 +130,6 @@ const isAlreadyExists = (error: PlatformError.PlatformError) =>
 
 const isTransient = (error: PlatformError.PlatformError) =>
   error.reason._tag === "PermissionDenied" || error.reason._tag === "Busy"
-const MESSAGE_EXT = ".md"
 
 let counter = 0
 const pad = (n: number, width = 2) => String(n).padStart(width, "0")
@@ -80,25 +142,45 @@ const makeId = (now: DateTime.Utc, from: string) => {
   return `${stamp}-${counter.toString(36).padStart(2, "0")}${randomBytes(3).toString("hex")}-${from}`
 }
 
+/** "10m" / "2h" / "30s" / "1d" from now, or an ISO 8601 date as given. */
+export const resolveExpires = (value: string, nowMs: number): string | undefined => {
+  const m = /^(\d+)\s*(s|m|h|d)$/.exec(value.trim())
+  if (m) {
+    const unit = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 }[m[2] as "s" | "m" | "h" | "d"]
+    return new Date(nowMs + Number(m[1]) * unit).toISOString()
+  }
+  return Number.isFinite(Date.parse(value)) ? value : undefined
+}
+
 /**
  * The file mailbox. One folder per box under the root, one file per message.
- * send writes "<id>.md.tmp" then renames it to "<id>.md" (atomic on one volume); read renames each message
- * into "<box>/read/", so of several concurrent readers exactly one gets each message.
+ * send writes "<id>.md.tmp" then renames it to "<id>.md" (atomic on one volume) in every recipient's box; read claims
+ * each message into "<box>/read/", so of several concurrent readers exactly one gets each message.
  */
 export class Mailbox extends Context.Service<Mailbox, {
   readonly config: MailConfig["Service"]
   /** This agent's own box, or a MailError when AGENT_MAIL_BOX is not set. */
   readonly self: Effect.Effect<string, MailError>
   readonly send: (options: SendOptions) => Effect.Effect<Message, MailError>
-  /** Returns new mail, oldest first, and files it under read/. */
+  /** Returns new mail, oldest first, and files it under read/ (expired mail goes to expired/ instead). */
   readonly read: (box: string) => Effect.Effect<ReadonlyArray<Message>, MailError>
-  /** Returns new mail without filing it. */
+  /** Returns new mail without filing it (expired mail is left out). */
   readonly peek: (box: string) => Effect.Effect<ReadonlyArray<Message>, MailError>
   readonly listBoxes: Effect.Effect<ReadonlyArray<BoxInfo>, MailError>
   /** Waits until the box has new mail, then reads it. Returns an empty array on timeout. */
   readonly wait: (box: string, timeout: Duration.Input) => Effect.Effect<ReadonlyArray<Message>, MailError>
   /** New mail as it arrives, filed as it is emitted (or left in place with keep). Never ends. */
   readonly tail: (box: string, options?: { readonly keep?: boolean }) => Stream.Stream<Message, MailError>
+  /** Files the given unread messages; returns the ones this caller won (others may have been read meanwhile). */
+  readonly claim: (box: string, ids: ReadonlyArray<string>) => Effect.Effect<ReadonlyArray<Message>, MailError>
+  /** The last n filed messages, newest last. */
+  readonly history: (box: string, n: number) => Effect.Effect<ReadonlyArray<Message>, MailError>
+  /** A message in the box by id: unread, filed or expired. */
+  readonly find: (box: string, id: string) => Effect.Effect<Option.Option<Message>, MailError>
+  /** Relays a message from `box` to other boxes, adding a "received" line. Same id, same sender. */
+  readonly forward: (options: { readonly box: string; readonly id: string; readonly to: ReadonlyArray<string>; readonly by: string }) => Effect.Effect<Message, MailError>
+  /** The box folder (created if missing). */
+  readonly boxPath: (box: string) => Effect.Effect<string, MailError>
 }>()("agent-mail/Mailbox") {
   static readonly layer = Layer.effect(
     Mailbox,
@@ -119,6 +201,14 @@ export class Mailbox extends Context.Service<Mailbox, {
           Effect.retry({ while: isTransient, times: 12, schedule: Schedule.exponential("5 millis", 1.6) })
         )
 
+      const writeAtomic = (file: string, content: string) => {
+        const temp = file + ".tmp"
+        return fs.writeFileString(temp, content).pipe(
+          Effect.andThen(rename(temp, file)),
+          Effect.mapError(fail(`Cannot write ${file}`))
+        )
+      }
+
       const boxDir = Effect.fnUntraced(function*(box: string) {
         const name = yield* decodeBox(box).pipe(Effect.mapError((e) => new MailError({ message: `Bad box name "${box}": ${e.message}` })))
         const dir = path.join(config.root, name)
@@ -138,48 +228,74 @@ export class Mailbox extends Context.Service<Mailbox, {
         )
       })
 
+      /** Loads an unread message, or none if another reader filed it between the listing and the read. */
+      const loadUnread = (dir: string, file: string, box: string) =>
+        load(path.join(dir, file), box).pipe(
+          Effect.map(Option.some),
+          Effect.catch((e) => fs.exists(path.join(dir, file)).pipe(
+            Effect.orElseSucceed(() => true),
+            Effect.flatMap((exists) => exists ? Effect.fail(e) : Effect.succeed(Option.none<Message>()))
+          ))
+        )
+
       const self = Option.match(config.box, {
         onNone: () => Effect.fail(new MailError({ message: "No box set: set AGENT_MAIL_BOX (or pass --box)" })),
         onSome: (box) => decodeBox(box).pipe(Effect.mapError((e) => new MailError({ message: `Bad AGENT_MAIL_BOX "${box}": ${e.message}` })))
       })
 
+      const attachment = Effect.fnUntraced(function*(file: string) {
+        const absolute = path.resolve(file)
+        const bytes = yield* fs.readFile(absolute).pipe(Effect.mapError(fail(`Cannot attach ${absolute}`)))
+        return { path: absolute, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") } satisfies Attachment
+      })
+
+      /** Writes a message file into one box (temp + rename). Skips a box that already holds this id. */
+      const deliver = Effect.fnUntraced(function*(message: Message, box: string) {
+        const { dir } = yield* boxDir(box)
+        const final = path.join(dir, message.id + MESSAGE_EXT)
+        if (yield* fs.exists(final).pipe(Effect.orElseSucceed(() => false))) return
+        yield* writeAtomic(final, render(message))
+      })
+
       const send = Effect.fn("Mailbox.send")(function*(options: SendOptions) {
         const from = yield* decodeBox(options.from).pipe(Effect.mapError((e) => new MailError({ message: `Bad sender "${options.from}": ${e.message}` })))
-        const { dir, name: to } = yield* boxDir(options.to)
+        const to = typeof options.to === "string" ? [options.to] : [...options.to]
+        if (to.length === 0) return yield* new MailError({ message: "send needs at least one recipient" })
         const now = yield* DateTime.now
-        const message = yield* Schema.decodeUnknownEffect(Message)({
+        const nowMs = DateTime.toEpochMillis(now)
+        let expires: string | undefined
+        if (options.expires !== undefined) {
+          expires = resolveExpires(options.expires, nowMs)
+          if (expires === undefined) return yield* new MailError({ message: `Bad expires "${options.expires}": use ISO 8601 or 30s/10m/2h/1d` })
+        }
+        const attach = options.attach && options.attach.length > 0 ? yield* Effect.forEach(options.attach, attachment) : undefined
+        const fields: Record<string, unknown> = {
           id: makeId(now, from),
           from,
           to,
           at: DateTime.formatIso(now),
-          thread: options.thread,
           text: options.text
-        }).pipe(Effect.mapError((e) => new MailError({ message: e.message })))
-        const final = path.join(dir, message.id + MESSAGE_EXT)
-        const temp = final + ".tmp"
-        yield* fs.writeFileString(temp, render(message)).pipe(Effect.mapError(fail(`Cannot write ${temp}`)))
-        yield* rename(temp, final).pipe(Effect.mapError(fail(`Cannot deliver ${final}`)))
+        }
+        const optional = { ...options, expires, attach, cc: options.cc && options.cc.length > 0 ? options.cc : undefined }
+        for (const key of ["cc", "subject", "thread", "in_reply_to", "references", "reply_to", "priority", "kind", "receipt", "expires", "attach", "origin"] as const) {
+          if (optional[key] !== undefined) fields[key] = optional[key]
+        }
+        const message = yield* Schema.decodeUnknownEffect(Message)(fields).pipe(Effect.mapError((e) => new MailError({ message: e.message })))
+        yield* Effect.forEach(recipients(message), (box) => deliver(message, box), { discard: true })
         return message
       })
 
       const peek = Effect.fn("Mailbox.peek")(function*(box: string) {
         const { dir, name } = yield* boxDir(box)
         const files = yield* pending(dir)
-        const loaded = yield* Effect.forEach(files, (f) =>
-          load(path.join(dir, f), name).pipe(
-            Effect.map(Option.some),
-            // Another reader filed it between the listing and the read.
-            Effect.catchIf(() => true, (e) => fs.exists(path.join(dir, f)).pipe(
-              Effect.orElseSucceed(() => true),
-              Effect.flatMap((exists) => exists ? Effect.fail(e) : Effect.succeed(Option.none<Message>()))
-            ))
-          ))
-        return Arr.getSomes(loaded)
+        const loaded = Arr.getSomes(yield* Effect.forEach(files, (f) => loadUnread(dir, f, name)))
+        const now = Date.now()
+        return loaded.filter((m) => !isExpired(m, now))
       })
 
       /**
        * Claims one message for this reader. A plain rename is not enough: on Windows two concurrent renames of the
-       * same file can both succeed. So the reader first creates "read/<file>" exclusively (O_EXCL), which exactly
+       * same file can both succeed. So the reader first creates "<target>/<file>" exclusively (O_EXCL), which exactly
        * one reader wins, then renames the message over that placeholder.
        */
       const placeholder = (to: string) =>
@@ -199,16 +315,18 @@ export class Mailbox extends Context.Service<Mailbox, {
           Effect.orElseSucceed(() => false)
         )
 
-      const claim = Effect.fnUntraced(function*(dir: string, file: string, box: string) {
+      /** Moves an unread message into a sub-folder of the box; true if this caller won it. */
+      const claimInto = Effect.fnUntraced(function*(dir: string, file: string, folder: string) {
         const from = path.join(dir, file)
-        const to = path.join(dir, READ_DIR, file)
+        yield* fs.makeDirectory(path.join(dir, folder), { recursive: true }).pipe(Effect.mapError(fail(`Cannot create ${folder}`)))
+        const to = path.join(dir, folder, file)
         let won = yield* placeholder(to)
         if (!won && (yield* isStale(to)) && (yield* fs.exists(from).pipe(Effect.orElseSucceed(() => false)))) {
           yield* fs.remove(to).pipe(Effect.ignore)
           won = yield* placeholder(to)
         }
-        if (!won) return Option.none<Message>()
-        const moved = yield* rename(from, to).pipe(
+        if (!won) return false
+        return yield* rename(from, to).pipe(
           Effect.as(true),
           Effect.catch((error) =>
             // The source is gone (taken by a reader that does not use placeholders): drop ours and skip.
@@ -222,7 +340,37 @@ export class Mailbox extends Context.Service<Mailbox, {
             )
           )
         )
-        return moved ? Option.some(yield* load(to, box)) : Option.none<Message>()
+      })
+
+      /** Sends the read receipt a message asked for. */
+      const sendReceipt = (message: Message, reader: string, readAt: string) =>
+        send({
+          from: reader,
+          to: message.reply_to ?? message.from,
+          kind: "ack",
+          in_reply_to: message.id,
+          references: [...(message.references ?? []), message.id],
+          ...(message.thread === undefined ? {} : { thread: message.thread }),
+          subject: `Read: ${subjectOf(message)}`,
+          text: `read by ${reader} at ${readAt}`
+        }).pipe(Effect.ignore)
+
+      const claim = Effect.fnUntraced(function*(dir: string, file: string, box: string) {
+        const unread = yield* loadUnread(dir, file, box)
+        if (Option.isNone(unread)) return Option.none<Message>()
+        if (isExpired(unread.value, Date.now())) {
+          // Stale grants are filed unread, flagged by the folder they land in.
+          yield* claimInto(dir, file, EXPIRED_DIR)
+          return Option.none<Message>()
+        }
+        if (!(yield* claimInto(dir, file, READ_DIR))) return Option.none<Message>()
+        const filed = path.join(dir, READ_DIR, file)
+        const original = yield* load(filed, box)
+        const readAt = DateTime.formatIso(yield* DateTime.now)
+        const message = new Message({ ...original, read_at: readAt })
+        yield* writeAtomic(filed, render(message))
+        if (message.receipt === "read" && message.from !== box) yield* sendReceipt(message, box, readAt)
+        return Option.some(message)
       })
 
       const read = Effect.fn("Mailbox.read")(function*(box: string) {
@@ -242,7 +390,16 @@ export class Mailbox extends Context.Service<Mailbox, {
             const info = yield* fs.stat(dir).pipe(Effect.option)
             if (Option.isNone(info) || info.value.type !== "Directory") return Option.none<BoxInfo>()
             const files = yield* pending(dir)
-            return Option.some({ box: name, unread: files.length })
+            const expired = yield* pending(path.join(dir, EXPIRED_DIR)).pipe(Effect.orElseSucceed(() => [] as Array<string>))
+            const oldest = files.length === 0
+              ? Option.none<Date>()
+              : yield* fs.stat(path.join(dir, files[0]!)).pipe(Effect.map((i) => i.mtime), Effect.orElseSucceed(() => Option.none<Date>()))
+            return Option.some<BoxInfo>({
+              box: name,
+              unread: files.length,
+              ...(Option.isSome(oldest) ? { oldestUnreadAt: oldest.value.getTime() } : {}),
+              ...(expired.length > 0 ? { expired: expired.length } : {})
+            })
           }))
         return Arr.getSomes(boxes)
       }).pipe(Effect.withSpan("Mailbox.listBoxes"))
@@ -287,7 +444,45 @@ export class Mailbox extends Context.Service<Mailbox, {
           )
         }))
 
-      return Mailbox.of({ config, self, send, read, peek, listBoxes, wait, tail })
+      const claimIds = Effect.fn("Mailbox.claim")(function*(box: string, ids: ReadonlyArray<string>) {
+        const { dir, name } = yield* boxDir(box)
+        const claimed = yield* Effect.forEach([...ids].sort(), (id) => claim(dir, id + MESSAGE_EXT, name))
+        return Arr.getSomes(claimed)
+      })
+
+      const history = Effect.fn("Mailbox.history")(function*(box: string, n: number) {
+        const { dir, name } = yield* boxDir(box)
+        const readDir = path.join(dir, READ_DIR)
+        const files = (yield* pending(readDir)).slice(-Math.max(n, 0))
+        const loaded = yield* Effect.forEach(files, (f) => load(path.join(readDir, f), name).pipe(Effect.option))
+        // Empty placeholders (a claim in progress) don't parse and are skipped.
+        return Arr.getSomes(loaded)
+      })
+
+      const find = Effect.fn("Mailbox.find")(function*(box: string, id: string) {
+        const { dir, name } = yield* boxDir(box)
+        for (const folder of ["", READ_DIR, EXPIRED_DIR]) {
+          const file = path.join(dir, folder, id + MESSAGE_EXT)
+          const found = yield* load(file, name).pipe(Effect.option)
+          if (Option.isSome(found)) return found
+        }
+        return Option.none<Message>()
+      })
+
+      const forward = Effect.fn("Mailbox.forward")(function*(options: { readonly box: string; readonly id: string; readonly to: ReadonlyArray<string>; readonly by: string }) {
+        const found = yield* find(options.box, options.id)
+        if (Option.isNone(found)) return yield* new MailError({ message: `No message ${options.id} in box ${options.box}` })
+        const by = yield* decodeBox(options.by).pipe(Effect.mapError((e) => new MailError({ message: `Bad box "${options.by}": ${e.message}` })))
+        const at = DateTime.formatIso(yield* DateTime.now)
+        const { read_at: _readAt, ...rest } = found.value
+        const relayed = new Message({ ...rest, received: [...(found.value.received ?? []), `relayed by ${by}, ${at}`] })
+        yield* Effect.forEach(options.to, (box) => deliver(relayed, box), { discard: true })
+        return relayed
+      })
+
+      const boxPath = (box: string) => Effect.map(boxDir(box), (b) => b.dir)
+
+      return Mailbox.of({ config, self, send, read, peek, listBoxes, wait, tail, claim: claimIds, history, find, forward, boxPath })
     })
   )
 }
