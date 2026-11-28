@@ -52,6 +52,8 @@ export class LanNode extends Context.Service<LanNode, {
   readonly reject: (name: string) => Effect.Effect<void, LanError>
   readonly forget: (name: string) => Effect.Effect<void, LanError>
   readonly peers: Effect.Effect<ReadonlyArray<Peer>, LanError>
+  /** A paired peer was heard (verified) at host:port: remember the address and retry its outbox now. */
+  readonly peerSeen: (fingerprint: string, host: string, port: number) => Effect.Effect<void, LanError>
   /** One delivery pass over the outbox (respecting each node's backoff). */
   readonly flushOutbox: Effect.Effect<FlushReport, LanError>
   /** Delivers the outbox forever: a pass every 2 s. */
@@ -333,9 +335,20 @@ export class LanNode extends Context.Service<LanNode, {
           Effect.map(listDir(path.join(store.outboxDir, node)), (files) => ({ node, count: Arr.filter(files, Str.endsWith(".md")).length })))
       })
 
+      const peerSeen = Effect.fn("LanNode.peerSeen")(function*(fingerprint: string, host: string, port: number) {
+        const peers = yield* store.peers
+        const peer = Arr.findFirst(peers, (p) => p.fingerprint === fingerprint)
+        if (Option.isNone(peer)) return
+        if (peer.value.host !== host || peer.value.port !== port) {
+          yield* store.setPeers(Arr.map(peers, (p) => p.fingerprint === fingerprint ? { ...p, host, port } : p))
+        }
+        // The backoff resets when the peer announces (t3code's lesson: don't wait out a stale timer).
+        yield* Ref.update(backoff, (m) => new Map([...m].filter(([k]) => k !== peer.value.alias && !k.startsWith(`${peer.value.alias}#`))))
+      })
+
       return LanNode.of({
         handlers, info, requestPair, awaitPaired, pending, accept, reject, forget,
-        peers: store.peers, flushOutbox, runOutbox, outbox
+        peers: store.peers, peerSeen, flushOutbox, runOutbox, outbox
       })
     })
   )

@@ -190,7 +190,8 @@ plain HTTP, but every message is signed (Ed25519) and sealed (X25519 + HKDF + Ch
 
 ```sh
 lanmail lan enable --alias pc        # on each machine (prints the firewall rule on Windows)
-lanmail lan pair 192.168.1.20        # on pc: prints a 6-digit code and waits
+lanmail lan nearby                   # machines heard on the LAN
+lanmail lan pair mac                 # on pc (or by address: lan pair 192.168.1.20): prints a 6-digit code and waits
 lanmail lan pending                  # on mac: shows pc with the same code
 lanmail lan accept pc                # on mac: "same on pc? [y/N]" (Match and click)
 lanmail send lane@mac "build is up"  # queued in <root>/.lan/outbox/mac, delivered by pc's node
@@ -203,7 +204,10 @@ lanmail lan status                   # peers, outbox counts
 - Received mail shows `from bob@pc` and `[remote]`, with a `received:` line and `lan_verified:` (the checked key).
 - Only loopback, private, link-local and tailnet addresses may connect. Identity keys live outside the root
   (`%APPDATA%/lanmail` or `~/.config/lanmail`, or `LANMAIL_IDENTITY_DIR`).
-- Not yet: multicast discovery (pair by address for now).
+- Discovery: nodes announce alias, port and key fingerprint (never box names) on multicast 239.255.77.77, UDP 53320,
+  every 60 s. `lan nearby` lists them and `lan pair <name>` uses the address it heard; signed announcements let a paired
+  machine that changed IP be followed. Where multicast is blocked (guest Wi-Fi, VPN), pair by address.
+- `lan doctor` checks the node, the port, interfaces, discovery, each peer, and prints the firewall commands.
 
 ## Folder format
 

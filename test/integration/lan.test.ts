@@ -6,11 +6,11 @@ import { platform } from "../support/platform.ts"
 const ServerFile = Schema.Struct({ pid: Schema.Number })
 
 /** A machine: its own root, its own identity folder, its own port. Its server (the node) is killed after the test. */
-const machine = (alias: string, port: number) =>
+const machine = (alias: string, port: number, discoveryPort = port + 1000) =>
   Effect.gen(function*() {
     const root = yield* tempDir(`lanmail-${alias}-`)
     const identity = yield* tempDir(`lanmail-id-${alias}-`)
-    const env = { LANMAIL_ROOT: root, LANMAIL_IDENTITY_DIR: identity }
+    const env = { LANMAIL_ROOT: root, LANMAIL_IDENTITY_DIR: identity, LANMAIL_LAN_DISCOVERY_PORT: String(discoveryPort) }
     const cli = (args: ReadonlyArray<string>, box?: string) => runCli(args, box === undefined ? env : { ...env, LANMAIL_BOX: box })
     yield* Effect.addFinalizer(() =>
       Effect.gen(function*() {
@@ -72,5 +72,29 @@ describe("LAN between two real nodes on 127.0.0.1", () => {
       const fs = yield* FileSystem.FileSystem
       const path = yield* Path.Path
       assert.strictEqual((yield* fs.readDirectory(path.join(eve.root, ".lan", "outbox", "mac"))).length, 1)
+    }).pipe(Effect.scoped, Effect.provide(platform)), 120_000)
+
+  it.live("multicast discovery: nodes find each other, pair by name, and lan doctor reports them", () =>
+    Effect.gen(function*() {
+      const base = yield* Random.nextIntBetween(41000, 59000)
+      const group = base + 3 // one shared UDP port, like 53320 on a real LAN, but private to this test run
+      const pc = yield* machine("pc", base, group)
+      const mac = yield* machine("mac", base + 1, group)
+      for (const m of [pc, mac]) yield* m.cli(["lan", "enable", "--alias", m.alias, "--port", String(m.port)])
+      yield* eventually("pc hears mac", Effect.map(pc.cli(["lan", "nearby"]), (r) => Str.includes("mac")(r.stdout)), "30 seconds")
+      yield* eventually("mac hears pc", Effect.map(mac.cli(["lan", "nearby"]), (r) => Str.includes("pc")(r.stdout)), "30 seconds")
+
+      const pairing = yield* startCli(["lan", "pair", "mac"], pc.env)
+      yield* eventually("pc's code", Effect.map(Ref.get(pairing.lines), Arr.some(Str.startsWith("Code: "))), "20 seconds")
+      assert.isTrue(Arr.some(yield* Ref.get(pairing.lines), Str.includes("(found on the LAN)")))
+      yield* mac.cli(["lan", "accept", "pc", "--yes", "--i-am-human"])
+      assert.strictEqual(yield* pairing.exitCode, 0)
+
+      const doctor = (yield* pc.cli(["lan", "doctor"])).stdout
+      assert.include(doctor, "ok    node running")
+      assert.include(doctor, `ok    HTTP answers on port ${pc.port}`)
+      assert.include(doctor, "node(s) heard nearby: mac")
+      assert.include(doctor, "ok    mac reachable")
+      assert.include((yield* pc.cli(["lan", "nearby"])).stdout, "paired")
     }).pipe(Effect.scoped, Effect.provide(platform)), 120_000)
 })

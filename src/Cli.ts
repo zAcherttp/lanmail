@@ -9,9 +9,11 @@ import { isRemote, type Message, nodeKey, recipients, subjectOf } from "./Messag
 import { Identity, showFingerprint } from "./lan/Crypto.ts"
 import { layerHttpTransport } from "./lan/Http.ts"
 import { LanNode } from "./lan/Node.ts"
-import { findPeer, type LanConfigFile, LanStore, type Peer } from "./lan/Store.ts"
+import { findPeer, type LanConfigFile, LanStore, type Peer, resolveTarget } from "./lan/Store.ts"
+import { Discovery, LanNet } from "./lan/Discovery.ts"
+import { LanTransport } from "./lan/Transport.ts"
 import { DEFAULT_PORT } from "./lan/Wire.ts"
-import { serverLayer } from "./platform/NodeLan.ts"
+import { layerLanNet, serverLayer } from "./platform/NodeLan.ts"
 import { HookInput, Origin } from "./Origin.ts"
 import { awaitServer, serve, serverStatus, startServer, watchRemote } from "./Server.ts"
 import { VERSION } from "./version.ts"
@@ -339,8 +341,14 @@ const serveCommand = Command.make("serve", {
       onNone: () => Effect.never,
       onSome: (c) =>
         Effect.flatMap(Effect.service(LanNode), (n) =>
-          Effect.all([Layer.launch(serverLayer(c.port)), n.runOutbox], { concurrency: "unbounded", discard: true })
-        ).pipe(Effect.provide(lanLayer(root)))
+          Effect.flatMap(Effect.service(Discovery), (d) =>
+            Effect.all([
+              Layer.launch(serverLayer(c.port)),
+              n.runOutbox,
+              // Discovery failing (no multicast here) leaves pairing by address and delivery working.
+              Effect.scoped(d.run).pipe(Effect.catch((e) => Effect.logWarning(`lanmail: discovery off: ${e.message}`)), Effect.andThen(Effect.never))
+            ], { concurrency: "unbounded", discard: true }))
+        ).pipe(Effect.provide(Discovery.layer.pipe(Layer.provideMerge(lanLayer(root)))))
     })
     const outcome = yield* Effect.raceFirst(wake, node)
     if (outcome === "already-running") yield* Console.error("lanmail: a server already runs for this root")
@@ -363,7 +371,8 @@ const serverCommand = Command.make("server").pipe(
 // ---------------------------------------------------------------------------
 
 /** The LAN node for a root, as the CLI uses it (pairing, status). The node's server runs inside `serve`. */
-export const lanLayer = (root: string) =>
+export const lanLayer = (root: string) => lanLayerWith(root).pipe(Layer.provideMerge(layerLanNet))
+const lanLayerWith = (root: string) =>
   LanNode.layer.pipe(Layer.provideMerge(Layer.mergeAll(LanStore.layer, Identity.layer(root), layerHttpTransport)))
 
 const withLan = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -376,10 +385,7 @@ const withLan = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
 const endpointOf = (target: string) =>
   Effect.gen(function*() {
     const store = yield* LanStore
-    const known = yield* Effect.option(findPeer(yield* store.peers, target))
-    if (Option.isSome(known)) return { host: known.value.host, port: known.value.port }
-    const m = /^\[?([^\]]+?)\]?(?::(\d+))?$/.exec(target)
-    return { host: m?.[1] ?? target, port: m?.[2] === undefined ? DEFAULT_PORT : Number(m[2]) }
+    return yield* resolveTarget(yield* store.peers, yield* store.nearby, target, DEFAULT_PORT)
   })
 
 const sanitizeAlias = (name: string) =>
@@ -400,7 +406,7 @@ const lanEnable = Command.make("enable", {
     yield* Console.log(`LAN on: this machine is "${name}", fingerprint ${showFingerprint(identity.fingerprint)}, port ${port}.`)
     yield* Console.log(`Pair with another machine: lanmail lan pair <its address>. Mail it as box@<its name>.`)
     if (host.platform === "win32") {
-      yield* Console.log(`Windows: allow node on Private networks when asked, or as administrator:\n  netsh advfirewall firewall add rule name="lanmail" dir=in action=allow protocol=TCP localport=${port} profile=private`)
+      yield* Console.log(`Windows: allow node on Private networks when asked, or as administrator:\n  netsh advfirewall firewall add rule name="lanmail" dir=in action=allow protocol=TCP localport=${port} profile=private\n  netsh advfirewall firewall add rule name="lanmail-discovery" dir=in action=allow protocol=UDP localport=53320 profile=private`)
     }
   }))).pipe(Command.withDescription("Turn LAN mail on for this root (one root per machine); starts the node"))
 
@@ -435,14 +441,14 @@ const lanStatus = Command.make("status", {}, () =>
   }))).pipe(Command.withDescription("This node, its paired machines and their outboxes"))
 
 const lanPair = Command.make("pair", {
-  target: Argument.String("address").pipe(Argument.withDescription("The other machine: host or IP, optionally :port"))
+  target: Argument.String("target").pipe(Argument.withDescription("The other machine: its name as lan nearby shows it, or host/IP[:port]"))
 }, ({ target }) =>
   withLan(Effect.gen(function*() {
     const node = yield* LanNode
     const me = yield* node.info
     const to = yield* endpointOf(target)
     const { info, code } = yield* node.requestPair(to)
-    yield* Console.log(`Pairing with "${info.alias}" (${showFingerprint(info.fingerprint)}) at ${to.host}:${to.port}`)
+    yield* Console.log(`Pairing with "${info.alias}" (${showFingerprint(info.fingerprint)}) at ${to.host}:${to.port}${to.via === "nearby" ? " (found on the LAN)" : ""}`)
     yield* Console.log(`Code: ${code}`)
     yield* Console.log(`On ${info.alias}, check that it shows the same code, then accept there: lanmail lan accept ${me.alias}`)
     yield* Console.log("Waiting up to 5 minutes...")
@@ -506,9 +512,76 @@ const lanForget = Command.make("forget", {
     yield* Console.log(`Unpaired "${name}". Its mail is refused from now on.`)
   }))).pipe(Command.withDescription("Unpair a machine"))
 
+
+const lanNearby = Command.make("nearby", {}, () =>
+  withLan(Effect.gen(function*() {
+    const store = yield* LanStore
+    const nearby = yield* store.nearby
+    const peers = yield* store.peers
+    yield* Console.log(Arr.isReadonlyArrayNonEmpty(nearby)
+      ? Arr.join(Arr.map(nearby, (n) => {
+        const paired = Arr.some(peers, (p) => p.fingerprint === n.fingerprint)
+        return `  ${n.alias}\t${showFingerprint(n.fingerprint)}\t${n.host}:${n.port}${paired ? "\tpaired" : "\tlanmail lan pair " + n.alias}`
+      }), "\n")
+      : "No lanmail nodes heard in the last 3 minutes. (Is the LAN on here and there? lanmail lan doctor)")
+  }))).pipe(Command.withDescription("lanmail nodes announcing on this network (needs this machine's node running)"))
+
+const lanDoctor = Command.make("doctor", {}, () =>
+  withLan(Effect.gen(function*() {
+    const host = yield* Host
+    const store = yield* LanStore
+    const identity = yield* Identity
+    const net = yield* LanNet
+    const transport = yield* LanTransport
+    const mailbox = yield* Mailbox
+    const ok = (s: string) => Console.log(`  ok    ${s}`)
+    const bad = (s: string) => Console.log(`  FIX   ${s}`)
+    const note = (s: string) => Console.log(`        ${s}`)
+    const config = yield* store.config
+    if (Option.isNone(config) || !config.value.enabled) {
+      return yield* bad("LAN is off: lanmail lan enable")
+    }
+    const c = config.value
+    yield* ok(`LAN on as "${c.alias}", port ${c.port}, fingerprint ${showFingerprint(identity.fingerprint)}`)
+    const status = yield* Effect.option(serverStatus(mailbox.config.root))
+    if (Option.isSome(status)) yield* ok("node running")
+    else yield* bad("node not running: lanmail lan enable (or lanmail serve) starts it")
+    const self = yield* Effect.option(transport.info({ host: "127.0.0.1", port: c.port }))
+    if (Option.exists(self, (i) => i.fingerprint === identity.fingerprint)) yield* ok(`HTTP answers on port ${c.port}`)
+    else yield* bad(`nothing answers on 127.0.0.1:${c.port} (another program on the port? a node from another root?)`)
+    const interfaces = yield* net.interfaces
+    const lan = Arr.filter(interfaces, (i) => !i.virtual)
+    if (Arr.isReadonlyArrayNonEmpty(lan)) yield* ok(`LAN interfaces: ${Arr.join(Arr.map(lan, (i) => `${i.name} ${i.address}`), ", ")}`)
+    else yield* bad("no LAN interface (only loopback or virtual adapters): join a network")
+    const skipped = Arr.filter(interfaces, (i) => i.virtual)
+    if (Arr.isReadonlyArrayNonEmpty(skipped)) yield* note(`not announced on: ${Arr.join(Arr.map(skipped, (i) => i.name), ", ")}`)
+    const nearby = yield* store.nearby
+    if (Arr.isReadonlyArrayNonEmpty(nearby)) yield* ok(`${nearby.length} node(s) heard nearby: ${Arr.join(Arr.map(nearby, (n) => n.alias), ", ")}`)
+    else {
+      yield* bad("no other node heard on the multicast group (239.255.77.77, UDP 53320)")
+      yield* note("multicast can be blocked by guest Wi-Fi / client isolation or a VPN: pair by address instead (lanmail lan pair 192.168.1.20)")
+      if (host.platform === "darwin") yield* note("macOS 15+: allow Local Network for your terminal app (System Settings > Privacy & Security > Local Network)")
+    }
+    const peers = yield* store.peers
+    yield* Effect.forEach(peers, (p) =>
+      Effect.option(transport.info({ host: p.host, port: p.port })).pipe(
+        Effect.flatMap(Option.match({
+          onNone: () => bad(`${p.alias} at ${p.host}:${p.port} unreachable (asleep, moved, or its firewall)`),
+          onSome: (i) => i.fingerprint === p.fingerprint
+            ? ok(`${p.alias} reachable at ${p.host}:${p.port}`)
+            : bad(`${p.host}:${p.port} answers with another key than ${p.alias}'s: not delivering there`)
+        }))
+      ), { discard: true })
+    if (host.platform === "win32") {
+      yield* note("Windows firewall: the network must be Private, and node allowed on it. As administrator:")
+      yield* note(`  netsh advfirewall firewall add rule name="lanmail" dir=in action=allow protocol=TCP localport=${c.port} profile=private`)
+      yield* note(`  netsh advfirewall firewall add rule name="lanmail-discovery" dir=in action=allow protocol=UDP localport=53320 profile=private`)
+    }
+  }))).pipe(Command.withDescription("Check the LAN setup: node, port, interfaces, discovery, peers, firewall"))
+
 const lan = Command.make("lan").pipe(
   Command.withDescription("Mail between machines on the LAN (off by default)"),
-  Command.withSubcommands([lanEnable, lanDisable, lanStatus, lanPair, lanPending, lanAccept, lanReject, lanForget])
+  Command.withSubcommands([lanEnable, lanDisable, lanStatus, lanNearby, lanPair, lanPending, lanAccept, lanReject, lanForget, lanDoctor])
 )
 
 const mcp = Command.make("mcp", {}, () =>

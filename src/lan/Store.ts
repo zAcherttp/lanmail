@@ -27,6 +27,16 @@ export const Pending = Schema.Struct({
 })
 export type Pending = typeof Pending.Type
 
+/** A node heard on the multicast group (unverified: a hint for pairing by name). */
+export const Nearby = Schema.Struct({
+  alias: Schema.String,
+  fingerprint: Schema.String,
+  host: Schema.String,
+  port: Schema.Number,
+  lastSeen: Schema.Number
+})
+export type Nearby = typeof Nearby.Type
+
 export const LanConfigFile = Schema.Struct({
   enabled: Schema.Boolean,
   alias: Schema.String,
@@ -37,6 +47,9 @@ export type LanConfigFile = typeof LanConfigFile.Type
 const PeersJson = Schema.fromJsonString(Schema.Array(Peer))
 const PendingJson = Schema.fromJsonString(Schema.Array(Pending))
 const ConfigJson = Schema.fromJsonString(LanConfigFile)
+const NearbyJson = Schema.fromJsonString(Schema.Array(Nearby))
+/** How long a nearby node stays listed after its last announcement. */
+export const NEARBY_TTL_MS = 180_000
 
 export const MAX_PENDING = 10
 export const PENDING_TTL_MS = 24 * 3_600_000
@@ -52,6 +65,9 @@ export class LanStore extends Context.Service<LanStore, {
   /** Pending requests, dropping any older than 24 h. */
   readonly pending: Effect.Effect<ReadonlyArray<Pending>, LanError>
   readonly setPending: (pending: ReadonlyArray<Pending>) => Effect.Effect<void, LanError>
+  /** Nodes the running node heard in the last 3 minutes (written by discovery, read by the CLI). */
+  readonly nearby: Effect.Effect<ReadonlyArray<Nearby>, LanError>
+  readonly setNearby: (nearby: ReadonlyArray<Nearby>) => Effect.Effect<void, LanError>
 }>()("lanmail/lan/LanStore") {
   static readonly layer = Layer.effect(
     LanStore,
@@ -93,7 +109,13 @@ export class LanStore extends Context.Service<LanStore, {
           const all = Option.getOrElse(yield* read("pending.json", PendingJson), (): ReadonlyArray<Pending> => [])
           return Arr.filter(all, (p) => now - p.at < PENDING_TTL_MS)
         }),
-        setPending: (p) => writeFile("pending.json", PendingJson, Arr.takeRight(p, MAX_PENDING))
+        setPending: (p) => writeFile("pending.json", PendingJson, Arr.takeRight(p, MAX_PENDING)),
+        nearby: Effect.gen(function*() {
+          const now = yield* Clock.currentTimeMillis
+          const all = Option.getOrElse(yield* read("nearby.json", NearbyJson), (): ReadonlyArray<Nearby> => [])
+          return Arr.filter(all, (n) => now - n.lastSeen < NEARBY_TTL_MS)
+        }),
+        setNearby: (n) => writeFile("nearby.json", NearbyJson, n)
       })
     })
   )
@@ -112,5 +134,25 @@ export const findPeer = (peers: ReadonlyArray<Peer>, name: string): Effect.Effec
         : `"${name}" matches ${matches.length} nodes; add the fingerprint: ${Arr.join(Arr.map(matches, (p) => `${p.alias}#${p.fingerprint.slice(0, 8)}`), ", ")}`
     }))
 }
+
+/**
+ * Where `lan pair <target>` goes: a paired node's last address, else a node heard nearby by alias (alias#fp when two
+ * share a name), else the target read as host[:port].
+ */
+export const resolveTarget = (peers: ReadonlyArray<Peer>, nearby: ReadonlyArray<Nearby>, target: string, defaultPort: number) =>
+  Effect.gen(function*() {
+    const known = Arr.findFirst(peers, (p) => p.alias === target || `${p.alias}#${p.fingerprint}`.startsWith(target) && Str.includes("#")(target))
+    if (Option.isSome(known)) return { host: known.value.host, port: known.value.port, via: "paired" as const }
+    const [alias = target, prefix] = Str.split(target, "#")
+    const heard = Arr.filter(nearby, (n) => n.alias === alias && (prefix === undefined || n.fingerprint.startsWith(prefix)))
+    if (heard.length > 1) {
+      return yield* new LanError({
+        message: `"${target}" is ${heard.length} nodes nearby; add the fingerprint: ${Arr.join(Arr.map(heard, (n) => `${n.alias}#${n.fingerprint.slice(0, 8)}`), ", ")}`
+      })
+    }
+    if (heard[0] !== undefined) return { host: heard[0].host, port: heard[0].port, via: "nearby" as const }
+    const m = /^\[?([^\]]+?)\]?(?::(\d+))?$/.exec(target)
+    return { host: m?.[1] ?? target, port: m?.[2] === undefined ? defaultPort : Number(m[2]), via: "address" as const }
+  })
 
 export const defaultLanConfig = (alias: string): LanConfigFile => ({ enabled: true, alias, port: DEFAULT_PORT })
