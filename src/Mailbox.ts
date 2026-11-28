@@ -1,4 +1,4 @@
-import { Array as Arr, Clock, Config, Context, DateTime, Duration, Effect, FileSystem, Layer, Option, Path, PlatformError, Random, Record, Ref, Schedule, Schema, Stream, String as Str } from "effect"
+import { Array as Arr, ByteSize, Clock, Config, Context, DateTime, Duration, Effect, FileSystem, Layer, Option, Path, PlatformError, Random, Record, Ref, Schedule, Schema, Stream, String as Str } from "effect"
 import { Digest } from "effect/crypto"
 import { Host } from "./Host.ts"
 import { type Attachment, BoxName, Message, isExpired, parse, recipients, render, subjectOf } from "./Message.ts"
@@ -336,7 +336,7 @@ export class Mailbox extends Context.Service<Mailbox, {
       const isStale = (to: string) =>
         Effect.all([fs.stat(to), Clock.currentTimeMillis]).pipe(
           Effect.map(([info, now]) =>
-            Number(info.size) === 0 &&
+            ByteSize.isZero(info.size) &&
             Option.match(info.mtime, { onNone: () => false, onSome: (t) => now - t.getTime() > Duration.toMillis(STALE_CLAIM) })
           ),
           Effect.orElseSucceed(() => false)

@@ -5,7 +5,13 @@ TypeScript on Effect 4 (`effect` 4.x, `@effect/platform-node`). Before writing E
 (Effect 4 names differ from v3: `Schema.decodeUnknownEffect`, `Effect.catch`, `Context.Service`, `Option.fromNullishOr`).
 
 Checks, all green before every commit: `pnpm check` (= `tsc --noEmit` with the Effect language-service diagnostics as
-errors, `node scripts/effect-gate.ts`, `vitest run`). Never commit with a failing gate; never quiet the checker with `as`.
+errors, `node scripts/effect-gate.ts`, unit tests); `pnpm check:all` adds the integration tests and runs before publish
+and in CI. Never commit with a failing gate; never quiet the checker with `as`.
+
+Tests: rules and timings are unit tests (`test/unit`, `it.effect`) over the in-memory FileSystem
+(`test/support/MemoryFileSystem.ts`) with `TestClock.adjust`, never real waiting. Only what needs real files or
+processes goes in `test/integration`, with timings shrunk through the environment and conditions polled
+(`eventually`), never fixed sleeps. The gate holds tests to the time, env, logging, JSON, exception and promise rules.
 
 ## Effect rules (src/)
 

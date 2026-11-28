@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest"
 import { Effect, Exit } from "effect"
-import { Message, parse, render } from "../src/Message.ts"
+import { Message, parse, render } from "../../src/Message.ts"
 
 describe("Message", () => {
   it.effect("round-trips through the file format", () =>

@@ -1,30 +1,19 @@
 import { assert, describe, it } from "@effect/vitest"
-import { NodeServices } from "@effect/platform-node"
 import { ConfigProvider, DateTime, Effect, FileSystem, Layer, Option, Path } from "effect"
 import { TestClock } from "effect/testing"
 import { createHash } from "node:crypto"
-import { MailConfig, Mailbox, resolveExpires } from "../src/Mailbox.ts"
-import { parse, render, subjectOf } from "../src/Message.ts"
-import { Host } from "../src/Host.ts"
-import { Origin } from "../src/Origin.ts"
-import { platform } from "./support.ts"
-
-const mailboxLayer = (root: string) =>
-  Mailbox.layer.pipe(Layer.provide(MailConfig.make({ root, pollInterval: 100 })), Layer.provide(platform))
+import { Mailbox, resolveExpires } from "../../src/Mailbox.ts"
+import { parse, render, subjectOf } from "../../src/Message.ts"
+import { Origin } from "../../src/Origin.ts"
+import { ROOT, memoryPlatform, unitServices } from "../support/layers.ts"
 
 const withMailbox = <A, E>(f: (mailbox: Mailbox["Service"], root: string) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>) =>
   Effect.gen(function*() {
-    const fs = yield* FileSystem.FileSystem
-    const root = yield* fs.makeTempDirectoryScoped({ prefix: "agent-mail-fields-" })
-    const mailbox = yield* Effect.provide(
-      Effect.service(Mailbox),
-      mailboxLayer(root)
-    )
-    return yield* f(mailbox, root)
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer))
+    return yield* f(yield* Effect.service(Mailbox), ROOT)
+  }).pipe(Effect.provide(unitServices()))
 
 describe("message fields", () => {
-  it.live("cc: one send lands with the same id in every to and cc box; each files its own copy", () =>
+  it.effect("cc: one send lands with the same id in every to and cc box; each files its own copy", () =>
     withMailbox((mailbox) =>
       Effect.gen(function*() {
         const sent = yield* mailbox.send({ from: "bob", to: ["lane-a", "lane-b"], cc: ["lane-c", "lane-a"], text: "rule change" })
@@ -38,7 +27,7 @@ describe("message fields", () => {
       })
     ))
 
-  it.live("subject: kept when given, else the text's first line", () =>
+  it.effect("subject: kept when given, else the text's first line", () =>
     withMailbox((mailbox) =>
       Effect.gen(function*() {
         const a = yield* mailbox.send({ from: "a", to: "b", text: "body", subject: "build #12 is up" })
@@ -50,7 +39,7 @@ describe("message fields", () => {
       })
     ))
 
-  it.live("in_reply_to + references: the chain grows by one id per reply", () =>
+  it.effect("in_reply_to + references: the chain grows by one id per reply", () =>
     withMailbox((mailbox) =>
       Effect.gen(function*() {
         const first = yield* mailbox.send({ from: "a", to: "b", text: "q1" })
@@ -63,7 +52,7 @@ describe("message fields", () => {
       })
     ))
 
-  it.live("reply_to: receipts (and replies) go to reply_to, not the sender", () =>
+  it.effect("reply_to: receipts (and replies) go to reply_to, not the sender", () =>
     withMailbox((mailbox) =>
       Effect.gen(function*() {
         yield* mailbox.send({ from: "lane-a", to: "phat", text: "via bob", reply_to: "bob", receipt: "read" })
@@ -74,7 +63,7 @@ describe("message fields", () => {
       })
     ))
 
-  it.live("receipt: reading sends an ack back that references the message and never wakes", () =>
+  it.effect("receipt: reading sends an ack back that references the message and never wakes", () =>
     withMailbox((mailbox) =>
       Effect.gen(function*() {
         const sent = yield* mailbox.send({ from: "bob", to: "lane", text: "go slot1", receipt: "read", thread: "slots" })
@@ -90,11 +79,13 @@ describe("message fields", () => {
       })
     ))
 
-  it.live("expires: read after expiry, the message is filed unread in expired/ and flagged in boxes", () =>
+  it.effect("expires: read after expiry, the message is filed unread in expired/ and flagged in boxes", () =>
     withMailbox((mailbox, root) =>
       Effect.gen(function*() {
-        yield* mailbox.send({ from: "bob", to: "lane", text: "slot1 is yours", expires: new Date(Date.now() - 1000).toISOString() })
+        yield* mailbox.send({ from: "bob", to: "lane", text: "slot1 is yours", expires: "1m" })
         const fresh = yield* mailbox.send({ from: "bob", to: "lane", text: "still good", expires: "10m" })
+        assert.strictEqual((yield* mailbox.peek("lane")).length, 2, "nothing has expired yet")
+        yield* TestClock.adjust("5 minutes")
         assert.deepStrictEqual((yield* mailbox.peek("lane")).map((m) => m.text), ["still good"], "peek leaves expired mail out")
         assert.deepStrictEqual((yield* mailbox.read("lane")).map((m) => m.id), [fresh.id])
         const fs = yield* FileSystem.FileSystem
@@ -108,7 +99,7 @@ describe("message fields", () => {
       })
     ))
 
-  it.live("attach: records path, size and sha256 without copying the file", () =>
+  it.effect("attach: records path, size and sha256 without copying the file", () =>
     withMailbox((mailbox, root) =>
       Effect.gen(function*() {
         const fs = yield* FileSystem.FileSystem
@@ -124,7 +115,7 @@ describe("message fields", () => {
       })
     ))
 
-  it.live("received: each relay adds a line; the id and sender stay", () =>
+  it.effect("received: each relay adds a line; the id and sender stay", () =>
     withMailbox((mailbox) =>
       Effect.gen(function*() {
         const sent = yield* mailbox.send({ from: "lane-a", to: "bob", text: "for phat" })
@@ -140,7 +131,7 @@ describe("message fields", () => {
       })
     ))
 
-  it.live("read_at: set when filed, absent while unread", () =>
+  it.effect("read_at: set when filed, absent while unread", () =>
     withMailbox((mailbox) =>
       Effect.gen(function*() {
         yield* mailbox.send({ from: "a", to: "b", text: "x" })
@@ -152,7 +143,7 @@ describe("message fields", () => {
       })
     ))
 
-  it.live("origin: stored as origin-* headers and parsed back", () =>
+  it.effect("origin: stored as origin-* headers and parsed back", () =>
     withMailbox((mailbox) =>
       Effect.gen(function*() {
         const origin = { via: "claude-code via agent-mail-cli/0.1.0", host: "pc", pid: "42", cwd: "E:/x", session: "s-1" }
@@ -168,8 +159,7 @@ describe("origin trace", () => {
   /** Origin over the real git checkout and file system, with a fixed host and the given environment. */
   const originWith = (env: Record<string, string>) =>
     Origin.layer.pipe(
-      Layer.provide(Host.layerTest({ cwd: process.cwd() })),
-      Layer.provide(platform),
+      Layer.provide(memoryPlatform({ cwd: "/work" })),
       Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env)))
     )
   const trace = (input: { readonly via: string; readonly boxDir?: string }, env: Record<string, string> = {}) =>
@@ -183,16 +173,15 @@ describe("origin trace", () => {
       assert.strictEqual(o.via, "test/1")
       assert.strictEqual(o.host, "test-host")
       assert.strictEqual(o.pid, "4242")
-      assert.strictEqual(o.cwd, process.cwd())
+      assert.strictEqual(o.cwd, "/work")
       assert.isUndefined(o.session)
       assert.isUndefined(o.model)
-      if (o.commit !== undefined) assert.match(o.commit, /^[0-9a-f]{40}$/)
+      assert.isUndefined(o.commit, "no git in unit tests (the integration suite checks real git facts)")
     }))
 
   it.effect("Claude Code: session, transcript and turn come from the prompt hook's record", () =>
     Effect.gen(function*() {
-      const fs = yield* FileSystem.FileSystem
-      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "agent-mail-origin-" })
+      const dir = "/mail/lane"
       const origin = yield* Effect.provide(Effect.service(Origin), originWith({}))
       yield* origin.recordSession(dir, { session_id: "abc", transcript_path: "C:/t.jsonl" })
       yield* origin.recordSession(dir, { session_id: "abc", transcript_path: "C:/t.jsonl" })
@@ -204,7 +193,7 @@ describe("origin trace", () => {
       assert.strictEqual((yield* origin.trace({ via: "x", boxDir: dir })).turn, "1", "a new session restarts the count")
       yield* TestClock.adjust("25 hours")
       assert.isUndefined((yield* origin.trace({ via: "x", boxDir: dir })).session, "an old record is not trusted")
-    }).pipe(Effect.scoped, Effect.provide(platform)))
+    }))
 
   it.effect("other harnesses: AGENT_MAIL_ORIGIN_* variables, and harness detection from the environment", () =>
     Effect.gen(function*() {

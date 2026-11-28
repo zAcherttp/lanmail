@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { type PendingMail, type PlanInput, defaultWakeSettings, pairKey, plan } from "../src/Wake.ts"
+import { type PendingMail, type PlanInput, defaultWakeSettings, pairKey, plan } from "../../src/Wake.ts"
 
 const s = defaultWakeSettings
 let seq = 0

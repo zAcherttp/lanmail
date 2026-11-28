@@ -39,10 +39,12 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "effect-gate": "node scripts/effect-gate.ts",
-    "check": "tsc --noEmit && node scripts/effect-gate.ts && vitest run",
+    "check": "tsc --noEmit && node scripts/effect-gate.ts && vitest run --project unit",
+    "check:all": "tsc --noEmit && node scripts/effect-gate.ts && vitest run",
     "prepare": "effect-language-service patch",
-    "prepublishOnly": "pnpm check",
-    "test": "vitest run",
+    "prepublishOnly": "pnpm check:all",
+    "test": "vitest run --project unit",
+    "test:all": "vitest run",
     "prepack": "pnpm build"
   },
   "dependencies": {

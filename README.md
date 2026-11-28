@@ -259,7 +259,10 @@ platform once, as `src/bin.ts` does: `NodeServices.layer`, `NodeCrypto.layerDige
 
 ```sh
 pnpm install
-pnpm check         # tsc with Effect diagnostics as errors + scripts/effect-gate.ts + vitest
+pnpm test          # unit tests: in-memory files and TestClock, no real waiting (~3 s)
+pnpm test:all      # unit + integration: real files, child processes, the wake server (~30 s)
+pnpm check         # tsc with Effect diagnostics as errors + scripts/effect-gate.ts + unit tests
+pnpm check:all     # the same with integration tests (prepublishOnly and CI)
 bash scripts/demo.sh
 ```
 
