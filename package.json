@@ -1,0 +1,38 @@
+{
+  "name": "agent-mail",
+  "version": "0.1.0",
+  "description": "Agent-agnostic file mailbox: MCP server (stdio) and CLI, built with Effect",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "agent-mail": "./dist/bin.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+  },
+  "keywords": ["mcp", "agents", "mailbox", "effect", "claude-code", "cli"],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepack": "pnpm build"
+  },
+  "dependencies": {
+    "@effect/platform-node": "^4.1.7",
+    "effect": "^4.1.7"
+  },
+  "devDependencies": {
+    "@effect/vitest": "^4.1.7",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.12"
+  }
+}

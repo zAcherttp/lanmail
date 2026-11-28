@@ -1,0 +1,5 @@
+minimumReleaseAgeExclude:
+  - '@effect/platform-node-shared@4.1.7'
+  - '@effect/platform-node@4.1.7'
+  - effect@4.1.7
+  - '@effect/vitest@4.1.7'
