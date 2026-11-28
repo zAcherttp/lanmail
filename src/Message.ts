@@ -1,6 +1,6 @@
 import { Array as Arr, DateTime, Effect, Match, Option, Record, Schema, String as Str } from "effect"
 
-/** A box name: a stable mailbox identity such as "bob" or "agent-mail". Safe as a folder name on every OS. */
+/** A box name: a stable mailbox identity such as "bob" or "lanmail". Safe as a folder name on every OS. */
 export const BoxName = Schema.String.pipe(
   Schema.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, {
     message: "Box names are 1-64 characters: letters, digits, '.', '_' or '-', starting with a letter or digit"
@@ -19,7 +19,7 @@ export const Attachment = Schema.Struct({
 })
 export type Attachment = typeof Attachment.Type
 
-export class Message extends Schema.Class<Message>("agent-mail/Message")({
+export class Message extends Schema.Class<Message>("lanmail/Message")({
   id: Schema.String,
   from: BoxName,
   /** Every box in `to` and `cc` gets its own copy with the same id. */
@@ -90,7 +90,7 @@ const nonEmptyJoin = (values: ReadonlyArray<string> | undefined, separator: stri
  *
  *   id: 20261128T004905123Z-3f9a1c-bob
  *   from: bob
- *   to: agent-mail
+ *   to: lanmail
  *   at: 2026-11-28T00:49:05.123Z
  *   subject: release
  *

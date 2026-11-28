@@ -18,7 +18,7 @@ export const serverAddress = Effect.fnUntraced(function*(root: string) {
   const windows = host.platform === "win32"
   const normalized = windows ? Str.toLowerCase(path.resolve(root)) : path.resolve(root)
   const hash = (yield* digest.digestHex(Digest.sha256, new TextEncoder().encode(normalized))).slice(0, 16)
-  return windows ? `\\\\.\\pipe\\agent-mail-${hash}` : path.join(host.tmpdir, `agent-mail-${hash}.sock`)
+  return windows ? `\\\\.\\pipe\\lanmail-${hash}` : path.join(host.tmpdir, `lanmail-${hash}.sock`)
 })
 
 // ---------------------------------------------------------------------------
@@ -138,7 +138,7 @@ const listen = (address: string, windows: boolean) =>
   })
 
 /**
- * `agent-mail serve`: one wake server for the whole root. Exits after `idleMs` with no subscribers, or at once if
+ * `lanmail serve`: one wake server for the whole root. Exits after `idleMs` with no subscribers, or at once if
  * another server already runs for this root.
  */
 export const serve = Effect.fnUntraced(function*(options: { readonly idleMs: number; readonly heartbeatMs?: number }): Effect.fn.Return<
@@ -171,7 +171,7 @@ export const serve = Effect.fnUntraced(function*(options: { readonly idleMs: num
     )
   yield* listening.value.run((socket) => track(handleConnection(hub, root, host.pid)(socket))).pipe(Effect.forkScoped)
 
-  // <root>/.server: who is serving, for humans and `agent-mail server status`.
+  // <root>/.server: who is serving, for humans and `lanmail server status`.
   const infoFile = path.join(root, ".server")
   const writeInfo = Clock.currentTimeMillis.pipe(
     Effect.flatMap((at) => fs.writeFileString(infoFile, `{"pid":${host.pid},"at":${at}}`)),
@@ -253,9 +253,9 @@ export const serverStatus = Effect.fnUntraced(function*(root: string) {
   )
 })
 
-/** Starts `agent-mail serve` for the root as a detached background process. AGENT_MAIL_NO_SERVER=1 turns this off. */
+/** Starts `lanmail serve` for the root as a detached background process. LANMAIL_NO_SERVER=1 turns this off. */
 export const startServer = Effect.fnUntraced(function*(root: string) {
-  const disabled = yield* Config.withDefault(Config.String("AGENT_MAIL_NO_SERVER"), "").pipe(Effect.orElseSucceed(() => ""))
+  const disabled = yield* Config.withDefault(Config.String("LANMAIL_NO_SERVER"), "").pipe(Effect.orElseSucceed(() => ""))
   if (disabled === "1") return
   yield* (yield* Host).spawnSelfDetached(["--root", root, "serve"]).pipe(Effect.ignore)
 })

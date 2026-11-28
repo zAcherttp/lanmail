@@ -13,7 +13,7 @@ const use = <A, E, R>(f: (m: Mailbox["Service"]) => Effect.Effect<A, E, R>) => E
 
 const withRoot = <A, E, R>(f: (root: string) => Effect.Effect<A, E, R>) =>
   Effect.gen(function*() {
-    return yield* f(yield* tempDir("agent-mail-fs-"))
+    return yield* f(yield* tempDir("lanmail-fs-"))
   }).pipe(Effect.scoped, Effect.provide(platform))
 
 describe.concurrent("real file system", () => {

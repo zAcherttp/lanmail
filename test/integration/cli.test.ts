@@ -18,9 +18,9 @@ const ToolText = Schema.Struct({ result: Schema.Struct({ content: Schema.Array(S
 /** Runs a test with a fresh real mail root, as box `box` by default. */
 const inRoot = <A, E, R>(f: (cli: (box: string, args: ReadonlyArray<string>, input?: string) => ReturnType<typeof runCli>, root: string) => Effect.Effect<A, E, R>) =>
   Effect.gen(function*() {
-    const root = yield* tempDir("agent-mail-cli-")
+    const root = yield* tempDir("lanmail-cli-")
     const cli = (box: string, args: ReadonlyArray<string>, input?: string) =>
-      runCli(args, { AGENT_MAIL_ROOT: root, AGENT_MAIL_BOX: box }, input === undefined ? {} : { input })
+      runCli(args, { LANMAIL_ROOT: root, LANMAIL_BOX: box }, input === undefined ? {} : { input })
     return yield* f(cli, root)
   }).pipe(Effect.scoped, Effect.provide(platform))
 
@@ -99,7 +99,7 @@ describe.concurrent("CLI", () => {
       Effect.gen(function*() {
         const fs = yield* FileSystem.FileSystem
         const path = yield* Path.Path
-        const watcher = yield* startCli(["watch", "--json"], { AGENT_MAIL_ROOT: root, AGENT_MAIL_BOX: "watcher-box", AGENT_MAIL_WAKE_QUIET_MS: "1500" })
+        const watcher = yield* startCli(["watch", "--json"], { LANMAIL_ROOT: root, LANMAIL_BOX: "watcher-box", LANMAIL_WAKE_QUIET_MS: "1500" })
         yield* eventually("the watcher's lock", fs.exists(path.join(root, "watcher-box", ".watch.lock")))
         yield* Effect.all([cli("alice", ["send", "watcher-box", "one"]), cli("carol", ["send", "watcher-box", "two"])], { concurrency: 2 })
         yield* eventually("a wake", Effect.map(Ref.get(watcher.lines), Arr.isReadonlyArrayNonEmpty))
@@ -115,7 +115,7 @@ describe.concurrent("CLI", () => {
   it.live("serves MCP over stdio", () =>
     inRoot((_cli, root) =>
       Effect.gen(function*() {
-        const mcp = yield* startCli(["mcp"], { AGENT_MAIL_ROOT: root, AGENT_MAIL_BOX: "mcp-user" })
+        const mcp = yield* startCli(["mcp"], { LANMAIL_ROOT: root, LANMAIL_BOX: "mcp-user" })
         const response = (id: number) =>
           Effect.gen(function*() {
             const find = Effect.flatMap(Ref.get(mcp.lines), (lines) =>
@@ -127,7 +127,7 @@ describe.concurrent("CLI", () => {
           })
         const rpc = (id: number, method: string, params: string) => mcp.send(`{"jsonrpc":"2.0","id":${id},"method":"${method}","params":${params}}`)
         yield* rpc(1, "initialize", '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}')
-        assert.include(yield* response(1), '"agent-mail"')
+        assert.include(yield* response(1), '"lanmail"')
         yield* mcp.send('{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}')
         yield* rpc(2, "tools/list", "{}")
         const tools = yield* decodeLine(ToolList)(yield* response(2))

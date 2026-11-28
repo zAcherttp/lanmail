@@ -142,7 +142,7 @@ export const MailToolkitLayer = MailToolkit.toLayer(Effect.gen(function*() {
       onNone: () => "unknown-client",
       onSome: (c) => `${c.name}/${c.version}`
     })
-    return `${client} via agent-mail-mcp/${VERSION}`
+    return `${client} via lanmail-mcp/${VERSION}`
   })
 
   const deliver = Effect.fnUntraced(function*(from: string, to: ReadonlyArray<string>, cc: ReadonlyArray<string> | undefined, args: SendArgs, threading: Threading = {}) {
@@ -212,9 +212,9 @@ const asFull = (message: Message) => [{ type: "text" as const, text: formatMessa
 /** The MCP server over stdio. Needs Mailbox, Presence, Origin and Stdio (from the entry point). */
 export const McpLayer = (version: string) =>
   McpServer.layerStdio({
-    name: "agent-mail",
+    name: "lanmail",
     version,
-    instructions: "File mailbox shared by agents. Your box comes from AGENT_MAIL_BOX. " +
+    instructions: "File mailbox shared by agents. Your box comes from LANMAIL_BOX. " +
       "Call read at the start of each turn; use wait to block until a reply arrives; reply keeps threads together.",
     protocols: [McpProtocol.v2025_11_25, McpProtocol.v2025_06_18, McpProtocol.v2025_03_26, McpProtocol.v2024_11_05],
     registrations: McpServer.toolkit(MailToolkit, {

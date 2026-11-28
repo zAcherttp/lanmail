@@ -3,7 +3,7 @@ import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
 const root = process.argv[2]
 const bin = process.argv[3] ?? fileURLToPath(new URL("../dist/bin.js", import.meta.url))
-const spawnServer = (box) => spawn(process.execPath, [bin, "mcp"], { env: { ...process.env, AGENT_MAIL_ROOT: root, AGENT_MAIL_BOX: box, AGENT_MAIL_POLL_MS: "300" }, stdio: ["pipe", "pipe", "inherit"] })
+const spawnServer = (box) => spawn(process.execPath, [bin, "mcp"], { env: { ...process.env, LANMAIL_ROOT: root, LANMAIL_BOX: box, LANMAIL_POLL_MS: "300" }, stdio: ["pipe", "pipe", "inherit"] })
 const client = (box) => {
   const child = spawnServer(box)
   let buf = "", id = 0

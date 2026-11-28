@@ -8,7 +8,7 @@ describe("Message", () => {
       const message = new Message({
         id: "20261128T004905123Z-01abcdef-bob",
         from: "bob",
-        to: ["agent-mail"],
+        to: ["lanmail"],
         at: "2026-11-28T00:49:05.123Z",
         thread: "release",
         text: "line one\n\nline three: with a colon\n"
@@ -28,9 +28,9 @@ describe("Message", () => {
   it.effect("parses the legacy mail.sh format, CRLF and a BOM", () =>
     Effect.gen(function*() {
       const legacy = String.fromCharCode(0xfeff) + "from: bob\r\nat: 2026-11-28 00:46:54\r\n\r\ngo slot1\r\n"
-      const parsed = yield* parse(legacy, { id: "20261128-004654-123-bob", to: "agent-mail" })
+      const parsed = yield* parse(legacy, { id: "20261128-004654-123-bob", to: "lanmail" })
       assert.strictEqual(parsed.id, "20261128-004654-123-bob")
-      assert.deepStrictEqual(parsed.to, ["agent-mail"])
+      assert.deepStrictEqual(parsed.to, ["lanmail"])
       assert.strictEqual(parsed.from, "bob")
       assert.strictEqual(parsed.at, "2026-11-28 00:46:54")
       assert.strictEqual(parsed.text, "go slot1")

@@ -1,4 +1,4 @@
-# agent-mail: agent instructions
+# lanmail: agent instructions
 
 TypeScript on Effect 4 (`effect` 4.x, `@effect/platform-node`). Before writing Effect code, read
 `node_modules/effect/CLAUDE.md` and the `ai-docs` it links; check names against `node_modules/effect/dist/*.d.ts`
@@ -19,7 +19,7 @@ Search Effect before writing TypeScript: if an Effect module does it (Schema, Op
 Predicate, Clock, DateTime, Random, Config, Schedule, Stream, Scope), use it. Write your own only when none fits, and
 say why in one comment line.
 
-- **Services.** `class X extends Context.Service<X, XShape>()("agent-mail/X")`. One `layer` (Live), and a `Test`
+- **Services.** `class X extends Context.Service<X, XShape>()("lanmail/X")`. One `layer` (Live), and a `Test`
   layer backed by a `Ref` state where a test needs one. No module-level singletons, no exported free functions that do I/O.
 - **Platform.** All file, path, OS and process access goes through Effect services: `FileSystem.FileSystem`,
   `Path.Path`, `ChildProcessSpawner` (effect/process), sockets via `@effect/platform-node` `NodeSocket` /

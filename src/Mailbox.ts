@@ -19,7 +19,7 @@ export interface ProjectSettings {
 }
 
 /**
- * A project opts in by naming its mail root in .agent-mail.json, found in the working folder or any parent:
+ * A project opts in by naming its mail root in .lanmail.json, found in the working folder or any parent:
  * {"root": "../lanes/mail", "box": "lane-a"}. A relative root is resolved against the file's folder.
  */
 export const findProjectFile = Effect.fnUntraced(function*(start: string) {
@@ -27,7 +27,7 @@ export const findProjectFile = Effect.fnUntraced(function*(start: string) {
   const path = yield* Path.Path
   const nonEmpty = (s: string | undefined) => Option.filter(Option.fromNullishOr(s), Str.isNonEmpty)
   const look = (dir: string): Effect.Effect<Option.Option<ProjectSettings>> =>
-    fs.readFileString(path.join(dir, ".agent-mail.json")).pipe(
+    fs.readFileString(path.join(dir, ".lanmail.json")).pipe(
       Effect.option,
       Effect.flatMap(Option.match({
         onSome: (text) =>
@@ -45,14 +45,14 @@ export const findProjectFile = Effect.fnUntraced(function*(start: string) {
 export class MailConfig extends Context.Service<MailConfig, {
   /** Folder holding one sub-folder per box. */
   readonly root: string
-  /** This agent's own box, from AGENT_MAIL_BOX. */
+  /** This agent's own box, from LANMAIL_BOX. */
   readonly box: Option.Option<string>
   /** Poll interval for wait/tail, as a fallback for file events that Windows can miss. */
   readonly pollInterval: Duration.Duration
   /** Where the root came from. Only a named root (not "default") opts a project in to the shared wake server. */
   readonly rootSource: "flag" | "env" | "file" | "default"
-}>()("agent-mail/MailConfig") {
-  /** Root: --root, else AGENT_MAIL_ROOT, else .agent-mail.json, else ~/.agent-mail. Box: --box, AGENT_MAIL_BOX, .agent-mail.json. */
+}>()("lanmail/MailConfig") {
+  /** Root: --root, else LANMAIL_ROOT, else .lanmail.json, else ~/.lanmail. Box: --box, LANMAIL_BOX, .lanmail.json. */
   static readonly fromEnv = (overrides: { readonly root?: Option.Option<string>; readonly box?: Option.Option<string> } = {}) =>
     Layer.effect(
       MailConfig,
@@ -60,9 +60,9 @@ export class MailConfig extends Context.Service<MailConfig, {
         const host = yield* Host
         const path = yield* Path.Path
         const nonEmpty = Option.filter(Str.isNonEmpty)
-        const envRoot = nonEmpty(yield* Config.option(Config.String("AGENT_MAIL_ROOT")))
-        const envBox = nonEmpty(yield* Config.option(Config.String("AGENT_MAIL_BOX")))
-        const pollMs = yield* Config.withDefault(Config.Int("AGENT_MAIL_POLL_MS"), 500)
+        const envRoot = nonEmpty(yield* Config.option(Config.String("LANMAIL_ROOT")))
+        const envBox = nonEmpty(yield* Config.option(Config.String("LANMAIL_BOX")))
+        const pollMs = yield* Config.withDefault(Config.Int("LANMAIL_POLL_MS"), 500)
         const project = Option.getOrElse(yield* findProjectFile(host.cwd), () => ({ root: Option.none(), box: Option.none() }))
         const named: ReadonlyArray<readonly [Option.Option<string>, "flag" | "env" | "file"]> = [
           [nonEmpty(overrides.root ?? Option.none()), "flag"],
@@ -71,7 +71,7 @@ export class MailConfig extends Context.Service<MailConfig, {
         ]
         const [root, rootSource] = Arr.findFirst(named, ([r]) => Option.isSome(r)).pipe(
           Option.flatMap(([r, source]) => Option.map(r, (value) => [value, source] as const)),
-          Option.getOrElse(() => [path.join(host.home, ".agent-mail"), "default"] as const)
+          Option.getOrElse(() => [path.join(host.home, ".lanmail"), "default"] as const)
         )
         return MailConfig.of({
           root: path.resolve(root),
@@ -159,7 +159,7 @@ export const resolveExpires = (value: string, now: DateTime.Utc): Option.Option<
  */
 export class Mailbox extends Context.Service<Mailbox, {
   readonly config: MailConfig["Service"]
-  /** This agent's own box, or a MailError when AGENT_MAIL_BOX is not set. */
+  /** This agent's own box, or a MailError when LANMAIL_BOX is not set. */
   readonly self: Effect.Effect<string, MailError>
   readonly send: (options: SendOptions) => Effect.Effect<Message, MailError>
   /** Returns new mail, oldest first, and files it under read/ (expired mail goes to expired/ instead). */
@@ -181,7 +181,7 @@ export class Mailbox extends Context.Service<Mailbox, {
   readonly forward: (options: { readonly box: string; readonly id: string; readonly to: ReadonlyArray<string>; readonly by: string }) => Effect.Effect<Message, MailError>
   /** The box folder (created if missing). */
   readonly boxPath: (box: string) => Effect.Effect<string, MailError>
-}>()("agent-mail/Mailbox") {
+}>()("lanmail/Mailbox") {
   static readonly layer = Layer.effect(
     Mailbox,
     Effect.gen(function*() {
@@ -253,8 +253,8 @@ export class Mailbox extends Context.Service<Mailbox, {
         )
 
       const self = Option.match(config.box, {
-        onNone: () => Effect.fail(new MailError({ message: "No box set: set AGENT_MAIL_BOX (or pass --box)" })),
-        onSome: (box) => decodeBox(box).pipe(Effect.mapError((e) => new MailError({ message: `Bad AGENT_MAIL_BOX "${box}": ${e.message}` })))
+        onNone: () => Effect.fail(new MailError({ message: "No box set: set LANMAIL_BOX (or pass --box)" })),
+        onSome: (box) => decodeBox(box).pipe(Effect.mapError((e) => new MailError({ message: `Bad LANMAIL_BOX "${box}": ${e.message}` })))
       })
 
       const attachment = Effect.fnUntraced(function*(file: string) {

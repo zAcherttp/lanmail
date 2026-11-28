@@ -7,17 +7,17 @@ import { Host } from "../../src/Host.ts"
  * shrunk through the environment, and tests wait by polling a condition, never by a fixed sleep.
  */
 export const FAST_ENV: Readonly<Record<string, string>> = {
-  AGENT_MAIL_WAKE_QUIET_MS: "50",
-  AGENT_MAIL_POLL_MS: "20",
-  AGENT_MAIL_SERVER_START_MS: "5000",
-  AGENT_MAIL_SERVER_IDLE_MS: "2000"
+  LANMAIL_WAKE_QUIET_MS: "50",
+  LANMAIL_POLL_MS: "20",
+  LANMAIL_SERVER_START_MS: "5000",
+  LANMAIL_SERVER_IDLE_MS: "2000"
 }
 
-/** Variables a test may set; anything else in AGENT_MAIL_* is cleared so the parent shell can't leak in. */
+/** Variables a test may set; anything else in LANMAIL_* is cleared so the parent shell can't leak in. */
 const CLEARED: Readonly<Record<string, undefined>> = {
-  AGENT_MAIL_ROOT: undefined,
-  AGENT_MAIL_BOX: undefined,
-  AGENT_MAIL_NO_SERVER: undefined
+  LANMAIL_ROOT: undefined,
+  LANMAIL_BOX: undefined,
+  LANMAIL_NO_SERVER: undefined
 }
 
 const node = Effect.gen(function*() {

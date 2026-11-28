@@ -1,4 +1,4 @@
-# agent-mail
+# lanmail
 
 A file mailbox for AI agents and scripts: an MCP server (stdio), a CLI and a wake server over a plain folder.
 Any MCP client (Claude Code, Cursor, Codex) and any language can use it, and mail survives restarts.
@@ -15,8 +15,8 @@ Built with [Effect](https://effect.website) 4.
 ## Install
 
 ```sh
-npx agent-mail --help          # or: pnpm dlx agent-mail --help
-npm i -g agent-mail            # puts `agent-mail` on PATH
+npx lanmail --help          # or: pnpm dlx lanmail --help
+npm i -g lanmail            # puts `lanmail` on PATH
 ```
 
 Node 20 or newer.
@@ -25,45 +25,45 @@ Node 20 or newer.
 
 | Setting | First of | Default |
 |---|---|---|
-| Root (folder of boxes) | `--root`, `AGENT_MAIL_ROOT`, `root` in `.agent-mail.json` | `~/.agent-mail` |
-| Your box | `--box`, `AGENT_MAIL_BOX`, `box` in `.agent-mail.json` | none (needed to read, wait or send) |
+| Root (folder of boxes) | `--root`, `LANMAIL_ROOT`, `root` in `.lanmail.json` | `~/.lanmail` |
+| Your box | `--box`, `LANMAIL_BOX`, `box` in `.lanmail.json` | none (needed to read, wait or send) |
 
 A box is a stable name such as `bob` or `lane-a`, never a session id: 1–64 characters (letters, digits, `.`, `_`,
 `-`) starting with a letter or digit.
 
-**Opting a project in.** Put `.agent-mail.json` in the project (it is found from any subfolder):
+**Opting a project in.** Put `.lanmail.json` in the project (it is found from any subfolder):
 
 ```json
 { "root": "../lanes/mail", "box": "lane-a" }
 ```
 
 A relative `root` is resolved against the file's folder. Every project that names the same root shares that root's
-one wake server. With no root named (the `~/.agent-mail` default), nothing runs in the background: `watch` watches
+one wake server. With no root named (the `~/.lanmail` default), nothing runs in the background: `watch` watches
 its own box in-process.
 
 ## CLI
 
 ```sh
-agent-mail send bob "build #12 is up" --subject "build 12" --thread release
-agent-mail send lane-a,lane-b "rule change" --cc bob         # one message, a copy in every box
-echo "long text" | agent-mail send bob -                    # text from stdin
-agent-mail send bob "slot1 is yours" --urgent --expires 10m --receipt
-agent-mail send bob "trace attached" --attach trace.json,shot.png
-agent-mail reply <id> "on it"            # to reply_to (or the sender), same thread, reference chain; --all copies everyone
-agent-mail forward <id> phat             # relay unchanged, adding a "received" line
-agent-mail read                          # new mail, clean view, filed under read/
-agent-mail peek                          # new mail, left unread
-agent-mail ls                            # one line per unread message
-agent-mail show <id>                     # one message with every header
-agent-mail history -n 5                  # the last 5 filed messages (after a lost wake, say)
-agent-mail boxes                         # every box: unread count, oldest unread's age, expired count
-agent-mail wait --timeout 60             # block until mail arrives; exit 2 on timeout
-agent-mail tail [--keep]                 # every new message as it arrives, no wake rules
-agent-mail watch [--json]                # wakes, by the wake rules (below)
-agent-mail serve                         # the shared wake server (watch starts it for you)
-agent-mail server status
-agent-mail mcp                           # the MCP server on stdio
-agent-mail hook prompt | hook stop       # Claude Code hooks
+lanmail send bob "build #12 is up" --subject "build 12" --thread release
+lanmail send lane-a,lane-b "rule change" --cc bob         # one message, a copy in every box
+echo "long text" | lanmail send bob -                    # text from stdin
+lanmail send bob "slot1 is yours" --urgent --expires 10m --receipt
+lanmail send bob "trace attached" --attach trace.json,shot.png
+lanmail reply <id> "on it"            # to reply_to (or the sender), same thread, reference chain; --all copies everyone
+lanmail forward <id> phat             # relay unchanged, adding a "received" line
+lanmail read                          # new mail, clean view, filed under read/
+lanmail peek                          # new mail, left unread
+lanmail ls                            # one line per unread message
+lanmail show <id>                     # one message with every header
+lanmail history -n 5                  # the last 5 filed messages (after a lost wake, say)
+lanmail boxes                         # every box: unread count, oldest unread's age, expired count
+lanmail wait --timeout 60             # block until mail arrives; exit 2 on timeout
+lanmail tail [--keep]                 # every new message as it arrives, no wake rules
+lanmail watch [--json]                # wakes, by the wake rules (below)
+lanmail serve                         # the shared wake server (watch starts it for you)
+lanmail server status
+lanmail mcp                           # the MCP server on stdio
+lanmail hook prompt | hook stop       # Claude Code hooks
 ```
 
 `read`, `peek`, `history`, `wait`, `tail` and `watch` show a **clean view** by default: one summary line (id,
@@ -89,7 +89,7 @@ The agent gives only what it knows; the tool fills `id`, `from`, `at` and the or
 ### Claude Code
 
 ```sh
-claude mcp add agent-mail --env AGENT_MAIL_BOX=lane-a --env AGENT_MAIL_ROOT=/path/to/mail -- npx -y agent-mail mcp
+claude mcp add lanmail --env LANMAIL_BOX=lane-a --env LANMAIL_ROOT=/path/to/mail -- npx -y lanmail mcp
 ```
 
 Or in `.mcp.json`:
@@ -97,10 +97,10 @@ Or in `.mcp.json`:
 ```json
 {
   "mcpServers": {
-    "agent-mail": {
+    "lanmail": {
       "command": "npx",
-      "args": ["-y", "agent-mail", "mcp"],
-      "env": { "AGENT_MAIL_BOX": "lane-a", "AGENT_MAIL_ROOT": "/path/to/mail" }
+      "args": ["-y", "lanmail", "mcp"],
+      "env": { "LANMAIL_BOX": "lane-a", "LANMAIL_ROOT": "/path/to/mail" }
     }
   }
 }
@@ -115,22 +115,22 @@ Or in `.mcp.json`:
 `~/.codex/config.toml`:
 
 ```toml
-[mcp_servers.agent-mail]
+[mcp_servers.lanmail]
 command = "npx"
-args = ["-y", "agent-mail", "mcp"]
-env = { AGENT_MAIL_BOX = "lane-a", AGENT_MAIL_ROOT = "/path/to/mail" }
+args = ["-y", "lanmail", "mcp"]
+env = { LANMAIL_BOX = "lane-a", LANMAIL_ROOT = "/path/to/mail" }
 ```
 
-On Windows, if a client can't start `npx` directly, use `"command": "cmd", "args": ["/c", "npx", "-y", "agent-mail", "mcp"]`.
+On Windows, if a client can't start `npx` directly, use `"command": "cmd", "args": ["/c", "npx", "-y", "lanmail", "mcp"]`.
 
 ## Claude Code hooks
 
 ```json
 {
-  "env": { "AGENT_MAIL_BOX": "lane-a", "AGENT_MAIL_ROOT": "/path/to/mail" },
+  "env": { "LANMAIL_BOX": "lane-a", "LANMAIL_ROOT": "/path/to/mail" },
   "hooks": {
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "npx -y agent-mail hook prompt" }] }],
-    "Stop": [{ "hooks": [{ "type": "command", "command": "npx -y agent-mail hook stop" }] }]
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "npx -y lanmail hook prompt" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "npx -y lanmail hook stop" }] }]
   }
 }
 ```
@@ -138,13 +138,13 @@ On Windows, if a client can't start `npx` directly, use `"command": "cmd", "args
 - `hook prompt` marks the box busy, so the watcher never interrupts a turn, and records the session id, transcript and
   turn count for the origin trace.
 - `hook stop` hands over new mail: it files it and prints `{"decision": "block", "reason": "<the mail>"}`, so the
-  session handles it without a separate turn. It blocks at most 3 times in a row (`AGENT_MAIL_STOP_BLOCKS`); after
+  session handles it without a separate turn. It blocks at most 3 times in a row (`LANMAIL_STOP_BLOCKS`); after
   that it lets the session stop and leaves the mail to the watcher. With no mail it marks the box idle, then checks once
   more for mail that landed meanwhile.
 
 ## Waking agents
 
-`agent-mail watch` prints one wake per burst of mail, with the mail in it, for a Monitor or any script that turns
+`lanmail watch` prints one wake per burst of mail, with the mail in it, for a Monitor or any script that turns
 output lines into turns. `--json` gives one object per wake on one line.
 
 | Rule | Behaviour | Default |
@@ -161,7 +161,7 @@ One watcher per box: a second `watch` on the same box is refused (`tail --keep` 
 watcher's lock is taken over at once on the same machine, or after 90 s without a heartbeat elsewhere. `send` warns
 when the recipient has shown no sign of life (no hooks, no watcher) for 10 minutes.
 
-**The shared server.** For a named root, `watch` subscribes to that root's one wake server (`agent-mail serve`),
+**The shared server.** For a named root, `watch` subscribes to that root's one wake server (`lanmail serve`),
 starting it if needed. The server watches the whole root once and applies the rules centrally (the pair limit sees every
 box). It listens on a named pipe (Windows) or Unix socket derived from the root, writes `<root>/.server`, and exits 5
 minutes after its last subscriber leaves. If it dies, watchers restart it; if it can't start, they watch their own box
@@ -169,17 +169,17 @@ directly.
 
 | Variable | Default |
 |---|---|
-| `AGENT_MAIL_WAKE_QUIET_MS` / `AGENT_MAIL_WAKE_BURST_CAP_MS` | 3000 / 30000 |
-| `AGENT_MAIL_WAKE_MIN_GAP_MS` | 15000 |
-| `AGENT_MAIL_WAKE_PAIR_MAX` / `AGENT_MAIL_WAKE_PAIR_WINDOW_MS` | 4 / 60000 |
-| `AGENT_MAIL_WAKE_MAX_MESSAGES` / `AGENT_MAIL_WAKE_MAX_CHARS` | 10 / 8000 |
-| `AGENT_MAIL_BUSY_EXPIRY_MS` | 600000 |
-| `AGENT_MAIL_HEARTBEAT_MS` / `AGENT_MAIL_LOCK_EXPIRY_MS` | 30000 / 90000 |
-| `AGENT_MAIL_UNWATCHED_MS` | 600000 |
-| `AGENT_MAIL_STOP_BLOCKS` | 3 |
-| `AGENT_MAIL_POLL_MS` (file-event fallback) | 500 |
-| `AGENT_MAIL_SERVER_IDLE_MS` | 300000 |
-| `AGENT_MAIL_NO_SERVER=1` | never start a server |
+| `LANMAIL_WAKE_QUIET_MS` / `LANMAIL_WAKE_BURST_CAP_MS` | 3000 / 30000 |
+| `LANMAIL_WAKE_MIN_GAP_MS` | 15000 |
+| `LANMAIL_WAKE_PAIR_MAX` / `LANMAIL_WAKE_PAIR_WINDOW_MS` | 4 / 60000 |
+| `LANMAIL_WAKE_MAX_MESSAGES` / `LANMAIL_WAKE_MAX_CHARS` | 10 / 8000 |
+| `LANMAIL_BUSY_EXPIRY_MS` | 600000 |
+| `LANMAIL_HEARTBEAT_MS` / `LANMAIL_LOCK_EXPIRY_MS` | 30000 / 90000 |
+| `LANMAIL_UNWATCHED_MS` | 600000 |
+| `LANMAIL_STOP_BLOCKS` | 3 |
+| `LANMAIL_POLL_MS` (file-event fallback) | 500 |
+| `LANMAIL_SERVER_IDLE_MS` | 300000 |
+| `LANMAIL_NO_SERVER=1` | never start a server |
 
 The server takes its settings from the environment of the watcher that started it.
 
@@ -212,7 +212,7 @@ priority: urgent
 receipt: read
 expires: 2026-11-28T01:00:00.000Z
 attach: 9f86d081884c7d65... 1024 /path/to/trace.json
-origin-via: claude-code via agent-mail-cli/0.1.0
+origin-via: claude-code via lanmail-cli/0.1.0
 origin-host: build-pc
 origin-repo: https://github.com/you/game
 
@@ -235,7 +235,7 @@ The text, any length, any lines.
 | `attach` | tool | `<sha256> <size> <path>`, one line per file; the file is referenced, not copied |
 | `received` | tool on relay | `relayed by <box>, <time>`, one line per relay |
 | `read_at` | tool | When it was filed |
-| `origin-*` | tool | Where it was sent from: `via` (harness and tool version), `host`, `pid`, `cwd`, `repo`, `branch`, `commit`, and `session`, `transcript`, `turn`, `model` only where the harness exposes them (or `AGENT_MAIL_ORIGIN_*` sets them). Never guessed. |
+| `origin-*` | tool | Where it was sent from: `via` (harness and tool version), `host`, `pid`, `cwd`, `repo`, `branch`, `commit`, and `session`, `transcript`, `turn`, `model` only where the harness exposes them (or `LANMAIL_ORIGIN_*` sets them). Never guessed. |
 
 Unknown header keys are ignored. Files with only `from` and `at` also parse: `id` then comes from the file name and
 `to` from the folder.
@@ -249,7 +249,7 @@ Unknown header keys are ignored. Files with only `from` and `at` also parse: `id
 ## Library
 
 ```ts
-import { Mailbox, MailConfig, Presence, WakeHub, watch } from "agent-mail"
+import { Mailbox, MailConfig, Presence, WakeHub, watch } from "lanmail"
 ```
 
 Everything is an Effect service (`Mailbox`, `Presence`, `Origin`, `WakeHub`, `Host`). Provide the Node

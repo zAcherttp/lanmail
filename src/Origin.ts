@@ -5,10 +5,10 @@ import { Host } from "./Host.ts"
 /**
  * The origin trace a sender's tool stamps on each message ("origin-<key>" headers). Only facts the tool can see are
  * recorded; nothing is guessed. Session, transcript and turn come from the Claude Code hooks (`hook prompt` records
- * them per box) or from AGENT_MAIL_ORIGIN_* variables another harness sets.
+ * them per box) or from LANMAIL_ORIGIN_* variables another harness sets.
  */
 export interface OriginInput {
-  /** "<harness>/<version> via agent-mail-<cli|mcp>/<version>". */
+  /** "<harness>/<version> via lanmail-<cli|mcp>/<version>". */
   readonly via: string
   /** The sender's box folder, for the session record the hooks keep there. */
   readonly boxDir?: string | undefined
@@ -47,7 +47,7 @@ export class Origin extends Context.Service<Origin, {
   readonly recordSession: (boxDir: string, input: HookInput) => Effect.Effect<void>
   /** The harness running the CLI, from what it exposes in the environment. */
   readonly cliHarness: Effect.Effect<Option.Option<string>>
-}>()("agent-mail/Origin") {
+}>()("lanmail/Origin") {
   static readonly layer = Layer.effect(
     Origin,
     Effect.gen(function*() {
@@ -99,7 +99,7 @@ export class Origin extends Context.Service<Origin, {
       })
 
       const envOverride = (key: string) =>
-        Config.option(Config.String(`AGENT_MAIL_ORIGIN_${Str.toUpperCase(key)}`)).pipe(
+        Config.option(Config.String(`LANMAIL_ORIGIN_${Str.toUpperCase(key)}`)).pipe(
           Effect.map((o) => Option.map(Option.filter(o, Str.isNonEmpty), (v) => [key, v] as const)),
           Effect.orElseSucceed(() => Option.none<readonly [string, string]>())
         )

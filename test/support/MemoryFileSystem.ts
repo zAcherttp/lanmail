@@ -2,7 +2,7 @@ import { Array as Arr, ByteSize, Clock, Effect, FileSystem, Layer, Option, Platf
 
 /**
  * An in-memory FileSystem for unit tests: files and folders in a Ref, modification times from the (test) Clock, and
- * the semantics agent-mail relies on (exclusive create with "wx", rename replacing its target, NotFound / AlreadyExists
+ * the semantics lanmail relies on (exclusive create with "wx", rename replacing its target, NotFound / AlreadyExists
  * errors). File events never fire, so watchers run on their poll schedule, which TestClock drives.
  */
 interface Node {

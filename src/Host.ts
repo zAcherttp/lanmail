@@ -5,7 +5,7 @@ export class HostError extends Schema.TaggedError<HostError>()("HostError", {
 }) {}
 
 /**
- * The machine and process this tool runs in: everything agent-mail needs from the OS that FileSystem, Path and
+ * The machine and process this tool runs in: everything lanmail needs from the OS that FileSystem, Path and
  * ChildProcessSpawner don't cover. `layer` (in platform/NodeHost.ts) is the real process; `layerTest` is a fixed fake.
  */
 export interface HostShape {
@@ -24,7 +24,7 @@ export interface HostShape {
   readonly setExitCode: (code: number) => Effect.Effect<void>
 }
 
-export class Host extends Context.Service<Host, HostShape>()("agent-mail/Host") {
+export class Host extends Context.Service<Host, HostShape>()("lanmail/Host") {
   /** A fixed host for tests: no processes alive but this one, spawning is a no-op. */
   static readonly layerTest = (overrides: Partial<HostShape> = {}) =>
     Layer.succeed(Host, Host.of({

@@ -12,18 +12,18 @@ import { VERSION } from "./version.ts"
 import { Presence, type WakeEvent, WakeConfig, WakeHub, type WatcherBusy, formatWake, watch as watchBox } from "./Wake.ts"
 
 const rootFlag = Flag.String("root").pipe(
-  Flag.withDescription("Mail root folder (default: AGENT_MAIL_ROOT, else .agent-mail.json, else ~/.agent-mail)"),
+  Flag.withDescription("Mail root folder (default: LANMAIL_ROOT, else .lanmail.json, else ~/.lanmail)"),
   Flag.optional
 )
 const boxFlag = Flag.String("box").pipe(
   Flag.withAlias("b"),
-  Flag.withDescription("Your own box (default: AGENT_MAIL_BOX, else .agent-mail.json)"),
+  Flag.withDescription("Your own box (default: LANMAIL_BOX, else .lanmail.json)"),
   Flag.optional
 )
 const jsonFlag = Flag.Boolean("json").pipe(Flag.withDescription("Print JSON instead of text"), Flag.withDefault(false))
 const fullFlag = Flag.Boolean("full").pipe(Flag.withDescription("Show every header, not just the summary line"), Flag.withDefault(false))
 
-const agentMail = Command.make("agent-mail").pipe(
+const agentMail = Command.make("lanmail").pipe(
   Command.withSharedFlags({ root: rootFlag, box: boxFlag }),
   Command.withDescription("Agent-agnostic file mailbox: CLI and MCP server")
 )
@@ -94,7 +94,7 @@ const sendAndReport = (base: Pick<SendOptions, "from" | "to" | "cc" | "in_reply_
     const presence = yield* Presence
     const origin = yield* Origin
     const harness = yield* origin.cliHarness
-    const via = `${Option.match(harness, { onNone: () => "", onSome: (h) => `${h} ` })}via agent-mail-cli/${VERSION}`
+    const via = `${Option.match(harness, { onNone: () => "", onSome: (h) => `${h} ` })}via lanmail-cli/${VERSION}`
     const message = yield* mailbox.send({
       ...base,
       text: yield* readText(text),
@@ -129,8 +129,8 @@ const send = Command.make("send", {
   }))).pipe(
   Command.withDescription("Send a message"),
   Command.withExamples([
-    { command: "agent-mail --box lane-a send bob 'build #12 is up'", description: "Mail bob" },
-    { command: "agent-mail send lane-a,lane-b 'rules changed' --cc bob --subject 'new rule'", description: "Mail several boxes at once" }
+    { command: "lanmail --box lane-a send bob 'build #12 is up'", description: "Mail bob" },
+    { command: "lanmail send lane-a,lane-b 'rules changed' --cc bob --subject 'new rule'", description: "Mail several boxes at once" }
   ])
 )
 
@@ -267,7 +267,7 @@ const watch = Command.make("watch", {
     const directWatch = watchBox(box).pipe(Stream.runForEach(print))
     // No named root: the project hasn't opted in, so nothing runs in the background.
     if (direct || mailbox.config.rootSource === "default") return yield* directWatch
-    const startMs = yield* Config.withDefault(Config.Int("AGENT_MAIL_SERVER_START_MS"), 5000).pipe(Effect.orElseSucceed(() => 5000))
+    const startMs = yield* Config.withDefault(Config.Int("LANMAIL_SERVER_START_MS"), 5000).pipe(Effect.orElseSucceed(() => 5000))
     /** Subscribe; start the server when there is none; restart it when it dies; give up after 4 failures. */
     const viaServer = (failures: number): Effect.Effect<void, MailError | WatcherBusy, Host | Path.Path | Digest.Digest> =>
       failures > 3
@@ -279,13 +279,13 @@ const watch = Command.make("watch", {
                 Effect.andThen(awaitServer(root, Duration.millis(startMs))),
                 Effect.flatMap((up) => viaServer(up ? failures : failures + 1))
               )
-              : Console.error(`agent-mail: the server for ${root} went away; restarting it`).pipe(
+              : Console.error(`lanmail: the server for ${root} went away; restarting it`).pipe(
                 Effect.andThen(viaServer(failures + 1))
               )
           )
         )
     yield* viaServer(0)
-    yield* Console.error(`agent-mail: no server for ${root}; watching ${box} directly`)
+    yield* Console.error(`lanmail: no server for ${root}; watching ${box} directly`)
     yield* directWatch
   }))).pipe(Command.withDescription(
     "Wake watcher: one wake per burst of mail, by the wake rules. Subscribes to the shared server for the root (starting it if needed) and falls back to watching directly"
@@ -293,15 +293,15 @@ const watch = Command.make("watch", {
 
 const serveCommand = Command.make("serve", {
   idle: Flag.Int("idle-seconds").pipe(
-    Flag.withDescription("Exit after this long with no subscribers (default: AGENT_MAIL_SERVER_IDLE_MS or 300 s)"),
+    Flag.withDescription("Exit after this long with no subscribers (default: LANMAIL_SERVER_IDLE_MS or 300 s)"),
     Flag.optional
   )
 }, ({ idle }) =>
   withServices(Effect.gen(function*() {
-    const envIdle = yield* Config.withDefault(Config.Int("AGENT_MAIL_SERVER_IDLE_MS"), 300_000).pipe(Effect.orElseSucceed(() => 300_000))
+    const envIdle = yield* Config.withDefault(Config.Int("LANMAIL_SERVER_IDLE_MS"), 300_000).pipe(Effect.orElseSucceed(() => 300_000))
     const idleMs = Option.match(idle, { onNone: () => envIdle, onSome: (s) => s * 1000 })
     const outcome = yield* Effect.scoped(serve({ idleMs })).pipe(Effect.provide(WakeHub.layer))
-    if (outcome === "already-running") yield* Console.error("agent-mail: a server already runs for this root")
+    if (outcome === "already-running") yield* Console.error("lanmail: a server already runs for this root")
   }))).pipe(Command.withDescription("Run the shared wake server for the root (watch starts it on its own)"))
 
 const serverStatusCommand = Command.make("status", {}, () =>
@@ -358,7 +358,7 @@ const hookStop = Command.make("stop", {}, () =>
       Effect.gen(function*() {
         yield* presence.setStopBlocks(box, blocks + 1)
         yield* presence.setState(box, "busy")
-        const reason = `New agent-mail for ${box} (now filed as read). Handle it before you stop:\n\n${formatMessages(messages)}`
+        const reason = `New lanmail for ${box} (now filed as read). Handle it before you stop:\n\n${formatMessages(messages)}`
         yield* Console.log(encodeDecision({ decision: "block", reason }))
       })
     if (blocks >= settings.stopBlocks) {
@@ -375,7 +375,7 @@ const hookStop = Command.make("stop", {}, () =>
     const late = yield* mailbox.read(box)
     if (Arr.isReadonlyArrayNonEmpty(late)) yield* block(late)
   }))).pipe(Command.withDescription(
-    "Claude Code Stop hook: hand over new mail by blocking the stop (at most AGENT_MAIL_STOP_BLOCKS times in a row), else mark the session idle"
+    "Claude Code Stop hook: hand over new mail by blocking the stop (at most LANMAIL_STOP_BLOCKS times in a row), else mark the session idle"
   ))
 
 const hook = Command.make("hook").pipe(

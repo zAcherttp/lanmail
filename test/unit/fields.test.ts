@@ -146,9 +146,9 @@ describe("message fields", () => {
   it.effect("origin: stored as origin-* headers and parsed back", () =>
     withMailbox((mailbox) =>
       Effect.gen(function*() {
-        const origin = { via: "claude-code via agent-mail-cli/0.1.0", host: "pc", pid: "42", cwd: "E:/x", session: "s-1" }
+        const origin = { via: "claude-code via lanmail-cli/0.1.0", host: "pc", pid: "42", cwd: "E:/x", session: "s-1" }
         const sent = yield* mailbox.send({ from: "a", to: "b", text: "x", origin })
-        assert.include(render(sent), "origin-via: claude-code via agent-mail-cli/0.1.0")
+        assert.include(render(sent), "origin-via: claude-code via lanmail-cli/0.1.0")
         const [got] = yield* mailbox.read("b")
         assert.deepStrictEqual(got!.origin, origin)
       })
@@ -185,7 +185,7 @@ describe("origin trace", () => {
       const origin = yield* Effect.provide(Effect.service(Origin), originWith({}))
       yield* origin.recordSession(dir, { session_id: "abc", transcript_path: "C:/t.jsonl" })
       yield* origin.recordSession(dir, { session_id: "abc", transcript_path: "C:/t.jsonl" })
-      const o = yield* origin.trace({ via: "claude-code via agent-mail-cli/0.1.0", boxDir: dir })
+      const o = yield* origin.trace({ via: "claude-code via lanmail-cli/0.1.0", boxDir: dir })
       assert.strictEqual(o.session, "abc")
       assert.strictEqual(o.transcript, "C:/t.jsonl")
       assert.strictEqual(o.turn, "2")
@@ -195,9 +195,9 @@ describe("origin trace", () => {
       assert.isUndefined((yield* origin.trace({ via: "x", boxDir: dir })).session, "an old record is not trusted")
     }))
 
-  it.effect("other harnesses: AGENT_MAIL_ORIGIN_* variables, and harness detection from the environment", () =>
+  it.effect("other harnesses: LANMAIL_ORIGIN_* variables, and harness detection from the environment", () =>
     Effect.gen(function*() {
-      const o = yield* trace({ via: "x" }, { AGENT_MAIL_ORIGIN_SESSION: "cursor-7", AGENT_MAIL_ORIGIN_MODEL: "some-model" })
+      const o = yield* trace({ via: "x" }, { LANMAIL_ORIGIN_SESSION: "cursor-7", LANMAIL_ORIGIN_MODEL: "some-model" })
       assert.strictEqual(o.session, "cursor-7")
       assert.strictEqual(o.model, "some-model")
       const harness = (env: Record<string, string>) =>
@@ -211,7 +211,7 @@ describe("origin trace", () => {
 
   it.effect("header values are single-line and parse back from origin-* headers", () =>
     Effect.gen(function*() {
-      const o = yield* trace({ via: "a\nb" }, { AGENT_MAIL_ORIGIN_TURN: "1\r\n2" })
+      const o = yield* trace({ via: "a\nb" }, { LANMAIL_ORIGIN_TURN: "1\r\n2" })
       assert.strictEqual(o.via, "a b")
       assert.strictEqual(o.turn, "1 2")
       const m = yield* parse("from: a\nat: now\norigin-repo: https://github.com/x/y\n\nt", { id: "i", to: "b" })

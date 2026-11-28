@@ -1,17 +1,17 @@
 {
-  "name": "agent-mail",
+  "name": "lanmail",
   "version": "0.1.0",
   "description": "Agent-agnostic file mailbox: MCP server (stdio) and CLI, built with Effect",
   "type": "module",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/zAcherttp/agent-mail.git"
+    "url": "git+https://github.com/zAcherttp/lanmail.git"
   },
-  "homepage": "https://github.com/zAcherttp/agent-mail#readme",
-  "bugs": "https://github.com/zAcherttp/agent-mail/issues",
+  "homepage": "https://github.com/zAcherttp/lanmail#readme",
+  "bugs": "https://github.com/zAcherttp/lanmail/issues",
   "bin": {
-    "agent-mail": "./dist/bin.js"
+    "lanmail": "./dist/bin.js"
   },
   "files": [
     "dist",

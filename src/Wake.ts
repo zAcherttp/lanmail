@@ -4,7 +4,7 @@ import { MailError, Mailbox } from "./Mailbox.ts"
 import { type Message, isAck, isUrgent } from "./Message.ts"
 
 /**
- * Wake rules (agent-mail-wake-debate.md, approved 2026-11-28). Every number is configurable; these are the defaults.
+ * Wake rules (lanmail-wake-debate.md, approved 2026-11-28). Every number is configurable; these are the defaults.
  */
 export interface WakeSettings {
   /** Rule 1: wake once no new mail has arrived for this long. */
@@ -49,22 +49,22 @@ export const defaultWakeSettings: WakeSettings = {
 }
 
 const envNames: { readonly [K in keyof WakeSettings]: string } = {
-  quietMs: "AGENT_MAIL_WAKE_QUIET_MS",
-  burstCapMs: "AGENT_MAIL_WAKE_BURST_CAP_MS",
-  minGapMs: "AGENT_MAIL_WAKE_MIN_GAP_MS",
-  pairMax: "AGENT_MAIL_WAKE_PAIR_MAX",
-  pairWindowMs: "AGENT_MAIL_WAKE_PAIR_WINDOW_MS",
-  maxMessages: "AGENT_MAIL_WAKE_MAX_MESSAGES",
-  maxChars: "AGENT_MAIL_WAKE_MAX_CHARS",
-  busyExpiryMs: "AGENT_MAIL_BUSY_EXPIRY_MS",
-  heartbeatMs: "AGENT_MAIL_HEARTBEAT_MS",
-  lockExpiryMs: "AGENT_MAIL_LOCK_EXPIRY_MS",
-  unwatchedMs: "AGENT_MAIL_UNWATCHED_MS",
-  stopBlocks: "AGENT_MAIL_STOP_BLOCKS"
+  quietMs: "LANMAIL_WAKE_QUIET_MS",
+  burstCapMs: "LANMAIL_WAKE_BURST_CAP_MS",
+  minGapMs: "LANMAIL_WAKE_MIN_GAP_MS",
+  pairMax: "LANMAIL_WAKE_PAIR_MAX",
+  pairWindowMs: "LANMAIL_WAKE_PAIR_WINDOW_MS",
+  maxMessages: "LANMAIL_WAKE_MAX_MESSAGES",
+  maxChars: "LANMAIL_WAKE_MAX_CHARS",
+  busyExpiryMs: "LANMAIL_BUSY_EXPIRY_MS",
+  heartbeatMs: "LANMAIL_HEARTBEAT_MS",
+  lockExpiryMs: "LANMAIL_LOCK_EXPIRY_MS",
+  unwatchedMs: "LANMAIL_UNWATCHED_MS",
+  stopBlocks: "LANMAIL_STOP_BLOCKS"
 }
 
-export class WakeConfig extends Context.Service<WakeConfig, WakeSettings>()("agent-mail/WakeConfig") {
-  /** Defaults, each overridable by its AGENT_MAIL_* variable (see README). */
+export class WakeConfig extends Context.Service<WakeConfig, WakeSettings>()("lanmail/WakeConfig") {
+  /** Defaults, each overridable by its LANMAIL_* variable (see README). */
   static readonly fromEnv = Layer.effect(
     WakeConfig,
     Config.all(Record.map(envNames, (name, key) => Config.withDefault(Config.Int(name), defaultWakeSettings[key]))).pipe(
@@ -183,7 +183,7 @@ export class Presence extends Context.Service<Presence, {
   readonly lock: (box: string) => Effect.Effect<void, MailError | WatcherBusy, Scope.Scope>
   readonly stopBlocks: (box: string) => Effect.Effect<number, MailError>
   readonly setStopBlocks: (box: string, n: number) => Effect.Effect<void, MailError>
-}>()("agent-mail/Presence") {
+}>()("lanmail/Presence") {
   static readonly layer = Layer.effect(
     Presence,
     Effect.gen(function*() {
@@ -401,7 +401,7 @@ interface Sub {
 }
 
 /**
- * The shared wake engine behind `agent-mail serve`: one filesystem watch over the whole root, every wake rule applied
+ * The shared wake engine behind `lanmail serve`: one filesystem watch over the whole root, every wake rule applied
  * centrally, and a registry of subscribed boxes (one subscriber per box).
  */
 export class WakeHub extends Context.Service<WakeHub, {
@@ -411,7 +411,7 @@ export class WakeHub extends Context.Service<WakeHub, {
    */
   readonly subscribe: (box: string) => Effect.Effect<Stream.Stream<WakeEvent, MailError>, MailError | WatcherBusy, Scope.Scope>
   readonly stats: Effect.Effect<{ readonly subscribers: ReadonlyArray<string>; readonly fsWatches: number; readonly passes: number; readonly lastError?: string }>
-}>()("agent-mail/WakeHub") {
+}>()("lanmail/WakeHub") {
   static readonly layer = Layer.effect(
     WakeHub,
     Effect.gen(function*() {
@@ -486,7 +486,7 @@ export class WakeHub extends Context.Service<WakeHub, {
 /** Text form of a wake, for a Monitor or a terminal: a header line, then each message in the given view. */
 export const formatWake = (event: WakeEvent, view: (m: Message) => string): string =>
   Arr.join([
-    `=== agent-mail wake: ${event.box}, ${event.messages.length} message(s)${event.urgent ? " (urgent)" : ""}`,
+    `=== lanmail wake: ${event.box}, ${event.messages.length} message(s)${event.urgent ? " (urgent)" : ""}`,
     ...Arr.map(event.messages, view),
     ...(event.truncated
       ? [`--- ${event.truncated.id} (from ${event.truncated.from}, too long: first ${event.truncated.head.length} chars, still unread)\n${event.truncated.head}`]
