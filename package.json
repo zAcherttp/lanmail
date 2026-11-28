@@ -4,6 +4,12 @@
   "description": "Agent-agnostic file mailbox: MCP server (stdio) and CLI, built with Effect",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zAcherttp/agent-mail.git"
+  },
+  "homepage": "https://github.com/zAcherttp/agent-mail#readme",
+  "bugs": "https://github.com/zAcherttp/agent-mail/issues",
   "bin": {
     "agent-mail": "./dist/bin.js"
   },
