@@ -55,11 +55,13 @@ export class Origin extends Context.Service<Origin, {
       const path = yield* Path.Path
       const host = yield* Host
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+      // A slow git (a loaded machine, a huge repo) must not hold up a send: give up after this long, default 2 s.
+      const gitTimeoutMs = yield* Config.withDefault(Config.Int("LANMAIL_GIT_TIMEOUT_MS"), 2000).pipe(Effect.orElseSucceed(() => 2000))
 
       const git = (args: ReadonlyArray<string>) =>
         spawner.string(ChildProcess.make("git", [...args], { cwd: host.cwd })).pipe(
           Effect.map(Str.trim),
-          Effect.timeoutOption(Duration.seconds(2)),
+          Effect.timeoutOption(Duration.millis(gitTimeoutMs)),
           Effect.map(Option.filter(Str.isNonEmpty)),
           Effect.orElseSucceed(() => Option.none<string>())
         )

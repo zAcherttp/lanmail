@@ -36,6 +36,20 @@ export const DeliverResult = Schema.Struct({
 })
 export type DeliverResult = typeof DeliverResult.Type
 
+/** "Stop sending to me": signed by the node that unpaired, so only it can send it. */
+export const UnpairNotice = Schema.Struct({
+  lanmail: Schema.Literal(1),
+  from: Schema.String,
+  to: Schema.String,
+  at: Schema.Number,
+  sig: Schema.String
+})
+export type UnpairNotice = typeof UnpairNotice.Type
+export const unpairText = (n: Omit<UnpairNotice, "sig">) => `lanmail-unpair|${n.from}|${n.to}|${n.at}`
+
+export const UnpairResult = Schema.Struct({ status: Schema.Literals(["removed", "ignored"]) })
+export type UnpairResult = typeof UnpairResult.Type
+
 export { Envelope }
 
 /** What an "accepted" answer signs: both fingerprints, so it can't be replayed for another pair. */

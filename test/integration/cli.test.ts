@@ -131,11 +131,16 @@ describe.concurrent("CLI", () => {
         yield* mcp.send('{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}')
         yield* rpc(2, "tools/list", "{}")
         const tools = yield* decodeLine(ToolList)(yield* response(2))
-        assert.deepStrictEqual(Arr.sort(Arr.map(tools.result.tools, (t) => t.name), Str.Order), ["forward", "history", "list_boxes", "peek", "read", "reply", "send", "show", "wait"])
+        assert.deepStrictEqual(Arr.sort(Arr.map(tools.result.tools, (t) => t.name), Str.Order), ["forward", "history", "lan_peers", "list_boxes", "peek", "read", "reply", "send", "show", "wait"])
         yield* rpc(3, "tools/call", '{"name":"send","arguments":{"to":"mcp-user","text":"note to self"}}')
         yield* response(3)
         yield* rpc(4, "tools/call", '{"name":"wait","arguments":{"timeout_seconds":5}}')
         assert.include((yield* decodeLine(ToolText)(yield* response(4))).result.content[0]?.text ?? "", "note to self")
+        // lan_peers is read-only and works with LAN off (no identity is created by asking).
+        yield* rpc(5, "tools/call", '{"name":"lan_peers","arguments":{}}')
+        const peers = yield* response(5)
+        assert.include(peers, '\\"enabled\\":false')
+        assert.include(peers, '\\"peers\\":[]')
       })))
 })
 

@@ -5,7 +5,7 @@ import { isRemote, Message, parse, parseAddress, render, subjectOf } from "../Me
 import { Identity, LanError, fingerprintOf, open, pairingCode, seal, showFingerprint, signText, verifyText } from "./Crypto.ts"
 import { findPeer, LanStore, type LanConfigFile, type Peer, type Pending } from "./Store.ts"
 import { type LanHandlers, LanTransport } from "./Transport.ts"
-import { acceptanceText, type DeliverResult, type Endpoint, type Info, type PairAnswer, type PairRequest } from "./Wire.ts"
+import { acceptanceText, type DeliverResult, type Endpoint, type Info, type PairAnswer, type PairRequest, type UnpairNotice, type UnpairResult, unpairText } from "./Wire.ts"
 
 export const HOP_CAP = 5
 export const OUTBOX_EXPIRY = Duration.days(3)
@@ -50,7 +50,8 @@ export class LanNode extends Context.Service<LanNode, {
   readonly pending: Effect.Effect<ReadonlyArray<Pending & { readonly code: string }>, LanError>
   readonly accept: (name: string) => Effect.Effect<Peer, LanError>
   readonly reject: (name: string) => Effect.Effect<void, LanError>
-  readonly forget: (name: string) => Effect.Effect<void, LanError>
+  /** Unpairs locally, then tells the peer (signed) so it stops sending at once. `notified` is false when it was unreachable. */
+  readonly forget: (name: string) => Effect.Effect<{ readonly peer: Peer; readonly notified: boolean }, LanError>
   readonly peers: Effect.Effect<ReadonlyArray<Peer>, LanError>
   /** A paired peer was heard (verified) at host:port: remember the address and retry its outbox now. */
   readonly peerSeen: (fingerprint: string, host: string, port: number) => Effect.Effect<void, LanError>
@@ -153,7 +154,8 @@ export class LanNode extends Context.Service<LanNode, {
         info,
         pair: handlePair,
         pairStatus: handlePairStatus,
-        deliver: (envelope, from) => handleDeliver(envelope, from)
+        deliver: (envelope, from) => handleDeliver(envelope, from),
+        unpair: (notice) => handleUnpair(notice)
       }
 
       // --- pairing: "Match and click" ------------------------------------------------------------------------------
@@ -240,6 +242,53 @@ export class LanNode extends Context.Service<LanNode, {
       const forget = Effect.fn("LanNode.forget")(function*(name: string) {
         const peer = yield* findPeer(yield* store.peers, name)
         yield* store.setPeers(Arr.filter(yield* store.peers, (p) => p.fingerprint !== peer.fingerprint))
+        const unsigned = { lanmail: 1 as const, from: identity.fingerprint, to: peer.fingerprint, at: yield* Clock.currentTimeMillis }
+        const sig = yield* crypto(signText(unpairText(unsigned)))
+        const answer = yield* transport.unpair({ host: peer.host, port: peer.port }, { ...unsigned, sig }).pipe(Effect.option)
+        return { peer, notified: Option.isSome(answer) }
+      })
+
+      /** The outbox folders that address `peer`: "mac", or "mac#<prefix of its fingerprint>". */
+      const foldersOf = (peer: Peer, folders: ReadonlyArray<string>) =>
+        Arr.filter(folders, (f) => {
+          const [alias, prefix] = Str.split(f, "#")
+          return alias === peer.alias && (prefix === undefined || peer.fingerprint.startsWith(prefix))
+        })
+
+      /** Bounces everything queued for `peer` at once (it unpaired us: retrying would only meet 403s). */
+      const bounceAllFor = (peer: Peer, reason: string) =>
+        Effect.gen(function*() {
+          const folders = foldersOf(peer, yield* listDir(store.outboxDir))
+          yield* Effect.forEach(folders, (folder) =>
+            Effect.gen(function*() {
+              const dir = path.join(store.outboxDir, folder)
+              yield* Effect.forEach(Arr.filter(yield* listDir(dir), Str.endsWith(".md")), (file) =>
+                Effect.gen(function*() {
+                  const full = path.join(dir, file)
+                  const text = yield* fs.readFileString(full).pipe(Effect.option)
+                  const message = Option.isSome(text) ? yield* parse(text.value, { id: file.slice(0, -3), to: folder }).pipe(Effect.option) : Option.none()
+                  if (Option.isSome(message)) yield* bounce(message.value, reason)
+                  yield* fs.remove(full).pipe(Effect.ignore)
+                }), { discard: true })
+            }), { discard: true })
+        })
+
+      /**
+       * A peer unpaired us. Accepted only with its pinned key's signature, addressed to us, and newer than the pairing
+       * (an old notice replayed after re-pairing changes nothing).
+       */
+      const handleUnpair = Effect.fn("LanNode.handleUnpair")(function*(notice: UnpairNotice) {
+        const ignored: UnpairResult = { status: "ignored" }
+        if (notice.to !== identity.fingerprint) return ignored
+        const peer = Arr.findFirst(yield* store.peers, (p) => p.fingerprint === notice.from)
+        if (Option.isNone(peer) || notice.at <= peer.value.pairedAt) return ignored
+        const { sig, ...unsigned } = notice
+        const valid = yield* crypto(verifyText(unpairText(unsigned), sig, peer.value.signingKey)).pipe(Effect.orElseSucceed(() => false))
+        if (!valid) return ignored
+        yield* store.setPeers(Arr.filter(yield* store.peers, (p) => p.fingerprint !== notice.from))
+        yield* bounceAllFor(peer.value, `${peer.value.alias} unpaired this machine`)
+        yield* Effect.logWarning(`lanmail: ${peer.value.alias} (${showFingerprint(peer.value.fingerprint)}) unpaired this machine`)
+        return { status: "removed" } satisfies UnpairResult
       })
 
       // --- outbox --------------------------------------------------------------------------------------------------

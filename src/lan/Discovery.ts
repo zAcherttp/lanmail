@@ -2,7 +2,9 @@ import { Array as Arr, Clock, Config, Context, Duration, Effect, Layer, Option, 
 import { Aead, Digest, Kdf, KeyAgreement, SecureRandom, Signature } from "effect/crypto"
 import { Identity, LanError, signText, verifyText } from "./Crypto.ts"
 import { LanNode } from "./Node.ts"
-import { LanStore, type Nearby } from "./Store.ts"
+import { LanStore, type Nearby, type StaticPeer } from "./Store.ts"
+import { LanTransport } from "./Transport.ts"
+import { fingerprintOf } from "./Crypto.ts"
 
 export const MULTICAST_GROUP = "239.255.77.77"
 export const DISCOVERY_PORT = 53320
@@ -109,6 +111,8 @@ export class Discovery extends Context.Service<Discovery, {
   readonly run: Effect.Effect<never, LanError, Scope.Scope>
   /** Nodes heard in the last 3 minutes (this process's view). */
   readonly nearby: Effect.Effect<ReadonlyArray<Nearby>>
+  /** One round of /info to every static address (run also does this every interval). */
+  readonly pollStatics: Effect.Effect<void>
 }>()("lanmail/lan/Discovery") {
   static readonly layer = Layer.effect(
     Discovery,
@@ -116,6 +120,7 @@ export class Discovery extends Context.Service<Discovery, {
       const net = yield* LanNet
       const node = yield* LanNode
       const store = yield* LanStore
+      const transport = yield* LanTransport
       type CryptoServices = Identity | Digest.Digest | Signature.Signature | KeyAgreement.KeyAgreement | Aead.Aead | Kdf.Kdf | SecureRandom.SecureRandom
       const context = yield* Effect.context<CryptoServices>()
       /** Runs a crypto step with the services captured when discovery was built. */
@@ -172,7 +177,27 @@ export class Discovery extends Context.Service<Discovery, {
           }
         }).pipe(Effect.catch((e) => Effect.logDebug(`lanmail discovery: ${e.message}`)))
 
-      const run = Effect.gen(function*() {
+      /**
+       * One static address (lan add): ask it for /info. What answers is listed as nearby; if it's a paired peer with the
+       * pinned key, the peer is followed to this address (the person chose it) and its backoff reset.
+       */
+      const pollStatic = (me: string) => (entry: StaticPeer) =>
+        Effect.gen(function*() {
+          const info = yield* transport.info(entry)
+          if (info.fingerprint === me || (yield* crypto(fingerprintOf(info.signingKey))) !== info.fingerprint) return
+          const now = yield* Clock.currentTimeMillis
+          yield* Ref.update(table, (m) => new Map([...m, [info.fingerprint, { alias: info.alias, fingerprint: info.fingerprint, host: entry.host, port: entry.port, lastSeen: now }]]))
+          yield* store.setNearby(yield* fresh)
+          const peer = Arr.findFirst(yield* store.peers, (p) => p.fingerprint === info.fingerprint && p.signingKey === info.signingKey)
+          if (Option.isSome(peer)) yield* node.peerSeen(info.fingerprint, entry.host, entry.port)
+        }).pipe(Effect.catch((e) => Effect.logDebug(`lanmail static peer ${entry.host}: ${e.message}`)))
+
+      const pollStatics = Effect.gen(function*() {
+        const me = (yield* node.info).fingerprint
+        yield* Effect.forEach(yield* store.statics, pollStatic(me), { concurrency: 4, discard: true })
+      }).pipe(Effect.catch((e) => Effect.logDebug(`lanmail static peers: ${e.message}`)))
+
+      const multicast = Effect.gen(function*() {
         const channel = yield* net.open(port)
         const me = yield* node.info
         const listen = channel.incoming.pipe(Stream.runForEach(handle(channel, me.fingerprint)))
@@ -181,10 +206,18 @@ export class Discovery extends Context.Service<Discovery, {
           Effect.repeat(Schedule.spaced(Duration.millis(everyMs)))
         )
         yield* Effect.all([listen, announce], { concurrency: "unbounded", discard: true })
+      }).pipe(
+        // No multicast here (blocked, no interface): static peers and pairing by address still work.
+        Effect.catch((e) => Effect.logWarning(`lanmail: multicast discovery off: ${e.message}`))
+      )
+
+      const run = Effect.gen(function*() {
+        const statics = pollStatics.pipe(Effect.repeat(Schedule.spaced(Duration.millis(everyMs))))
+        yield* Effect.all([multicast, statics], { concurrency: "unbounded", discard: true })
         return yield* Effect.never
       }).pipe(Effect.withSpan("Discovery.run"))
 
-      return Discovery.of({ run, nearby: fresh })
+      return Discovery.of({ run, nearby: fresh, pollStatics })
     })
   )
 }

@@ -3,7 +3,7 @@ import { HttpClient, HttpClientRequest, HttpRouter, HttpServerRequest, HttpServe
 import { Envelope, LanError } from "./Crypto.ts"
 import { LanNode } from "./Node.ts"
 import { LanTransport } from "./Transport.ts"
-import { DeliverResult, type Endpoint, Info, PairAnswer, PairRequest } from "./Wire.ts"
+import { DeliverResult, type Endpoint, Info, PairAnswer, PairRequest, UnpairNotice, UnpairResult } from "./Wire.ts"
 
 const BASE = "/lanmail/v1"
 const TIMEOUT = Duration.seconds(5)
@@ -56,7 +56,8 @@ export const layerHttpTransport = Layer.effect(
       info: (to) => call(HttpClientRequest.get(url(to, "/info")), json(Info)),
       pair: (to, request) => post(to, "/pair", request, json(PairRequest), json(PairAnswer)),
       pairStatus: (to, fp) => call(HttpClientRequest.get(url(to, `/pair/${fp}`)), json(PairAnswer)),
-      deliver: (to, envelope) => post(to, "/deliver", envelope, json(Envelope), json(DeliverResult))
+      deliver: (to, envelope) => post(to, "/deliver", envelope, json(Envelope), json(DeliverResult)),
+      unpair: (to, notice) => post(to, "/unpair", notice, json(UnpairNotice), json(UnpairResult))
     })
   })
 )
@@ -111,6 +112,11 @@ export const routes = Layer.unwrap(Effect.gen(function*() {
         onSome: (envelope) =>
           Effect.flatMap(h.deliver(envelope, from), (result) =>
             respond(json(DeliverResult), result.status === "stored" ? 202 : result.status === "duplicate" ? 208 : 403)(result))
+      })))),
+    HttpRouter.add("POST", `${BASE}/unpair`, guarded(() =>
+      Effect.flatMap(body(json(UnpairNotice)), Option.match({
+        onNone: () => problem(400, "bad unpair notice"),
+        onSome: (notice) => Effect.flatMap(h.unpair(notice), respond(json(UnpairResult)))
       }))))
   )
 }))

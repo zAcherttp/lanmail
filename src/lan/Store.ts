@@ -48,6 +48,10 @@ const PeersJson = Schema.fromJsonString(Schema.Array(Peer))
 const PendingJson = Schema.fromJsonString(Schema.Array(Pending))
 const ConfigJson = Schema.fromJsonString(LanConfigFile)
 const NearbyJson = Schema.fromJsonString(Schema.Array(Nearby))
+/** An address to poll with /info when multicast can't reach it (another subnet, a VPN, a Tailscale name). */
+export const StaticPeer = Schema.Struct({ host: Schema.String, port: Schema.Number })
+export type StaticPeer = typeof StaticPeer.Type
+const StaticJson = Schema.fromJsonString(Schema.Array(StaticPeer))
 /** How long a nearby node stays listed after its last announcement. */
 export const NEARBY_TTL_MS = 180_000
 
@@ -68,6 +72,11 @@ export class LanStore extends Context.Service<LanStore, {
   /** Nodes the running node heard in the last 3 minutes (written by discovery, read by the CLI). */
   readonly nearby: Effect.Effect<ReadonlyArray<Nearby>, LanError>
   readonly setNearby: (nearby: ReadonlyArray<Nearby>) => Effect.Effect<void, LanError>
+  /** Static addresses added with lan add. */
+  readonly statics: Effect.Effect<ReadonlyArray<StaticPeer>, LanError>
+  readonly setStatics: (statics: ReadonlyArray<StaticPeer>) => Effect.Effect<void, LanError>
+  /** Messages waiting in the outbox, per node folder. */
+  readonly outbox: Effect.Effect<ReadonlyArray<{ readonly node: string; readonly count: number }>>
 }>()("lanmail/lan/LanStore") {
   static readonly layer = Layer.effect(
     LanStore,
@@ -115,7 +124,15 @@ export class LanStore extends Context.Service<LanStore, {
           const all = Option.getOrElse(yield* read("nearby.json", NearbyJson), (): ReadonlyArray<Nearby> => [])
           return Arr.filter(all, (n) => now - n.lastSeen < NEARBY_TTL_MS)
         }),
-        setNearby: (n) => writeFile("nearby.json", NearbyJson, n)
+        setNearby: (n) => writeFile("nearby.json", NearbyJson, n),
+        statics: Effect.map(read("static.json", StaticJson), Option.getOrElse((): ReadonlyArray<StaticPeer> => [])),
+        setStatics: (s) => writeFile("static.json", StaticJson, s),
+        outbox: Effect.gen(function*() {
+          const list = (d: string) => fs.readDirectory(d).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []))
+          const root = path.join(dir, "outbox")
+          return yield* Effect.forEach(yield* list(root), (node) =>
+            Effect.map(list(path.join(root, node)), (files) => ({ node, count: Arr.filter(files, Str.endsWith(".md")).length })))
+        })
       })
     })
   )

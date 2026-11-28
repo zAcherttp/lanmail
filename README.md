@@ -208,6 +208,13 @@ lanmail lan status                   # peers, outbox counts
   every 60 s. `lan nearby` lists them and `lan pair <name>` uses the address it heard; signed announcements let a paired
   machine that changed IP be followed. Where multicast is blocked (guest Wi-Fi, VPN), pair by address.
 - `lan doctor` checks the node, the port, interfaces, discovery, each peer, and prints the firewall commands.
+- `lan add <host[:port]>` adds a static address for machines multicast can't reach (another subnet, a VPN, a Tailscale
+  name such as `mac.tailnet.ts.net`). The node asks it for `/info` every minute and follows a paired machine there;
+  the envelopes stay sealed, so a tunnel only adds reach. `lan remove` drops the address.
+- `lan forget <name>` unpairs and sends the other machine a signed notice: it unpairs too and bounces what it had
+  queued, instead of retrying into refusals for 3 days.
+- MCP: a read-only `lan_peers` tool shows whether LAN is on, the paired machines (mail them as `box@name`), machines
+  nearby and how much mail waits. No MCP tool pairs.
 
 ## Folder format
 

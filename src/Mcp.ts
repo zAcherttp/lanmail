@@ -1,5 +1,6 @@
 import { Array as Arr, Effect, Layer, Option, Schema } from "effect"
 import { McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effect/ai"
+import { LanStore } from "./lan/Store.ts"
 import { formatMessage, formatMessages } from "./format.ts"
 import { MailError, Mailbox } from "./Mailbox.ts"
 import { BoxName, Message, recipients, subjectOf } from "./Message.ts"
@@ -111,7 +112,21 @@ const Wait = Tool.make("wait", {
   failureMode: "return"
 })
 
-export const MailToolkit = Toolkit.make(Send, Reply, Forward, Read, Peek, Show, History, ListBoxes, Wait)
+const LanPeers = Tool.make("lan_peers", {
+  description: "Read-only view of LAN mail: whether it's on, this machine's name, the paired machines you can mail as " +
+    "box@name, machines heard nearby, and how much mail waits for each. Pairing is for people only (lanmail lan pair).",
+  success: Schema.Struct({
+    enabled: Schema.Boolean,
+    alias: Schema.optional(Schema.String),
+    peers: Schema.Array(Schema.Struct({ alias: Schema.String, fingerprint: Schema.String, address: Schema.String, waiting: Schema.Number })),
+    nearby: Schema.Array(Schema.Struct({ alias: Schema.String, fingerprint: Schema.String, paired: Schema.Boolean })),
+    pendingRequests: Schema.Number
+  }),
+  failure: MailError,
+  failureMode: "return"
+})
+
+export const MailToolkit = Toolkit.make(Send, Reply, Forward, Read, Peek, Show, History, ListBoxes, Wait, LanPeers)
 
 interface SendArgs {
   readonly text: string
@@ -135,6 +150,7 @@ export const MailToolkitLayer = MailToolkit.toLayer(Effect.gen(function*() {
   const mailbox = yield* Mailbox
   const presence = yield* Presence
   const origin = yield* Origin
+  const lan = yield* LanStore
 
   const via = Effect.gen(function*() {
     const context = yield* McpSchema.McpRequestContext
@@ -202,6 +218,23 @@ export const MailToolkitLayer = MailToolkit.toLayer(Effect.gen(function*() {
     wait: Effect.fn("tool.wait")(function*({ timeout_seconds }) {
       const seconds = Math.min(Math.max(timeout_seconds ?? 60, 0), 3600)
       return yield* mailbox.wait(yield* mailbox.self, seconds * 1000)
+    }),
+    lan_peers: Effect.fn("tool.lan_peers")(function*() {
+      const view = Effect.gen(function*() {
+        const config = yield* lan.config
+        const peers = yield* lan.peers
+        const outbox = yield* lan.outbox
+        const waiting = (alias: string) =>
+          Arr.reduce(Arr.filter(outbox, (o) => o.node === alias || o.node.startsWith(`${alias}#`)), 0, (n, o) => n + o.count)
+        return {
+          enabled: Option.exists(config, (c) => c.enabled),
+          ...Option.match(config, { onNone: () => ({}), onSome: (c) => ({ alias: c.alias }) }),
+          peers: Arr.map(peers, (p) => ({ alias: p.alias, fingerprint: p.fingerprint.slice(0, 16), address: `${p.host}:${p.port}`, waiting: waiting(p.alias) })),
+          nearby: Arr.map(yield* lan.nearby, (n) => ({ alias: n.alias, fingerprint: n.fingerprint.slice(0, 16), paired: Arr.some(peers, (p) => p.fingerprint === n.fingerprint) })),
+          pendingRequests: (yield* lan.pending).length
+        }
+      })
+      return yield* view.pipe(Effect.mapError((e) => new MailError({ message: e.message })))
     })
   })
 }))
@@ -219,5 +252,5 @@ export const McpLayer = (version: string) =>
     protocols: [McpProtocol.v2025_11_25, McpProtocol.v2025_06_18, McpProtocol.v2025_03_26, McpProtocol.v2024_11_05],
     registrations: McpServer.toolkit(MailToolkit, {
       content: { read: asText, peek: asText, wait: asText, history: asText, show: asFull }
-    }).pipe(Layer.provide(MailToolkitLayer))
+    }).pipe(Layer.provide(MailToolkitLayer), Layer.provide(LanStore.layer))
   })

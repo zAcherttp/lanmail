@@ -9,7 +9,7 @@ import { isRemote, type Message, nodeKey, recipients, subjectOf } from "./Messag
 import { Identity, showFingerprint } from "./lan/Crypto.ts"
 import { layerHttpTransport } from "./lan/Http.ts"
 import { LanNode } from "./lan/Node.ts"
-import { findPeer, type LanConfigFile, LanStore, type Peer, resolveTarget } from "./lan/Store.ts"
+import { findPeer, type LanConfigFile, LanStore, type Peer, resolveTarget, type StaticPeer } from "./lan/Store.ts"
 import { Discovery, LanNet } from "./lan/Discovery.ts"
 import { LanTransport } from "./lan/Transport.ts"
 import { DEFAULT_PORT } from "./lan/Wire.ts"
@@ -438,6 +438,8 @@ const lanStatus = Command.make("status", {}, () =>
       }), "\n")
       : "  no paired machines")
     if (Arr.isReadonlyArrayNonEmpty(pending)) yield* Console.log(`  ${pending.length} pairing request(s): lanmail lan pending`)
+    const statics = yield* store.statics
+    if (Arr.isReadonlyArrayNonEmpty(statics)) yield* Console.log(`  static addresses: ${Arr.join(Arr.map(statics, (s) => `${s.host}:${s.port}`), ", ")}`)
   }))).pipe(Command.withDescription("This node, its paired machines and their outboxes"))
 
 const lanPair = Command.make("pair", {
@@ -508,8 +510,11 @@ const lanForget = Command.make("forget", {
   name: Argument.String("name").pipe(Argument.withDescription("A paired machine's name or fingerprint"))
 }, ({ name }) =>
   withLan(Effect.gen(function*() {
-    yield* (yield* LanNode).forget(name)
-    yield* Console.log(`Unpaired "${name}". Its mail is refused from now on.`)
+    const { peer, notified } = yield* (yield* LanNode).forget(name)
+    yield* Console.log(`Unpaired "${peer.alias}". Its mail is refused from now on.`)
+    yield* Console.log(notified
+      ? `${peer.alias} was told (signed notice) and stops sending at once.`
+      : `${peer.alias} was unreachable, so it wasn't told; its mail gets refused until its outbox gives up.`)
   }))).pipe(Command.withDescription("Unpair a machine"))
 
 
@@ -525,6 +530,46 @@ const lanNearby = Command.make("nearby", {}, () =>
       }), "\n")
       : "No lanmail nodes heard in the last 3 minutes. (Is the LAN on here and there? lanmail lan doctor)")
   }))).pipe(Command.withDescription("lanmail nodes announcing on this network (needs this machine's node running)"))
+
+/** "host", "host:port", "10.0.0.2", "[fe80::1]:53320" to a static entry. */
+const staticOf = (target: string): StaticPeer => {
+  const m = /^\[?([^\]]+?)\]?(?::(\d+))?$/.exec(target)
+  return { host: m?.[1] ?? target, port: m?.[2] === undefined ? DEFAULT_PORT : Number(m[2]) }
+}
+
+const lanAdd = Command.make("add", {
+  target: Argument.String("address").pipe(Argument.withDescription("host, IP or Tailscale name, optionally :port"))
+}, ({ target }) =>
+  withLan(Effect.gen(function*() {
+    const store = yield* LanStore
+    const transport = yield* LanTransport
+    const entry = staticOf(target)
+    const peers = yield* store.peers
+    const others = Arr.filter(yield* store.statics, (s) => !(s.host === entry.host && s.port === entry.port))
+    yield* store.setStatics([...others, entry])
+    yield* Console.log(`Added ${entry.host}:${entry.port}; the node asks it for /info every minute (for networks multicast can't reach).`)
+    const info = yield* Effect.option(transport.info(entry))
+    yield* Option.match(info, {
+      onNone: () => Console.log("Nothing answers there yet (asleep, LAN off there, or a firewall). It stays on the list."),
+      onSome: (i) => {
+        const paired = Arr.some(peers, (p) => p.fingerprint === i.fingerprint)
+        return Console.log(`Found "${i.alias}" (${showFingerprint(i.fingerprint)}).${paired ? "" : ` Pair with it: lanmail lan pair ${entry.host}${entry.port === DEFAULT_PORT ? "" : `:${entry.port}`}`}`)
+      }
+    })
+  }))).pipe(Command.withDescription("Add a static peer address (another subnet, a VPN, a Tailscale name)"))
+
+const lanRemove = Command.make("remove", {
+  target: Argument.String("address").pipe(Argument.withDescription("An address added with lan add"))
+}, ({ target }) =>
+  withLan(Effect.gen(function*() {
+    const store = yield* LanStore
+    const entry = staticOf(target)
+    const all = yield* store.statics
+    const rest = Arr.filter(all, (s) => !(s.host === entry.host && s.port === entry.port))
+    if (rest.length === all.length) return yield* new MailError({ message: `${entry.host}:${entry.port} isn't a static peer (lanmail lan status lists them)` })
+    yield* store.setStatics(rest)
+    yield* Console.log(`Removed ${entry.host}:${entry.port}. Pairings are kept (lanmail lan forget unpairs).`)
+  }))).pipe(Command.withDescription("Remove a static peer address"))
 
 const lanDoctor = Command.make("doctor", {}, () =>
   withLan(Effect.gen(function*() {
@@ -581,7 +626,7 @@ const lanDoctor = Command.make("doctor", {}, () =>
 
 const lan = Command.make("lan").pipe(
   Command.withDescription("Mail between machines on the LAN (off by default)"),
-  Command.withSubcommands([lanEnable, lanDisable, lanStatus, lanNearby, lanPair, lanPending, lanAccept, lanReject, lanForget, lanDoctor])
+  Command.withSubcommands([lanEnable, lanDisable, lanStatus, lanNearby, lanAdd, lanRemove, lanPair, lanPending, lanAccept, lanReject, lanForget, lanDoctor])
 )
 
 const mcp = Command.make("mcp", {}, () =>

@@ -65,6 +65,11 @@ describe("LAN between two real nodes on 127.0.0.1", () => {
       yield* eventually("the reply on pc", Effect.map(pc.cli(["peek"], "bob"), (r) => Str.includes("hello back")(r.stdout)), "20 seconds")
       assert.include((yield* pc.cli(["read"], "bob")).stdout, "from lane@mac")
 
+      // lan add: a static address (these nodes use different discovery ports, so multicast can't join them).
+      const added = (yield* pc.cli(["lan", "add", `127.0.0.1:${mac.port}`])).stdout
+      assert.include(added, 'Found "mac"')
+      assert.include((yield* pc.cli(["lan", "status"])).stdout, `static addresses: 127.0.0.1:${mac.port}`)
+
       // eve never paired with mac: her mail waits in her outbox, and mac stores nothing (refusal itself: unit tests).
       const evePairs = yield* eve.cli(["send", "lane@mac", "let me in"], "eve")
       assert.include(evePairs.stderr, 'not paired with "mac"')
@@ -72,6 +77,10 @@ describe("LAN between two real nodes on 127.0.0.1", () => {
       const fs = yield* FileSystem.FileSystem
       const path = yield* Path.Path
       assert.strictEqual((yield* fs.readDirectory(path.join(eve.root, ".lan", "outbox", "mac"))).length, 1)
+
+      // Revocation: mac unpairs pc and tells it; pc drops mac at once.
+      assert.include((yield* mac.cli(["lan", "forget", "pc"])).stdout, "was told (signed notice)")
+      assert.include((yield* pc.cli(["lan", "status"])).stdout, "no paired machines")
     }).pipe(Effect.scoped, Effect.provide(platform)), 120_000)
 
   it.live("multicast discovery: nodes find each other, pair by name, and lan doctor reports them", () =>

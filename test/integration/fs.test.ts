@@ -78,7 +78,7 @@ describe.concurrent("real file system", () => {
   it.live("origin records real git facts of a checkout", () =>
     Effect.gen(function*() {
       const o = yield* Effect.flatMap(Effect.service(Origin), (origin) => origin.trace({ via: "test/1" })).pipe(
-        Effect.provide(Origin.layer.pipe(Layer.provide(platform), Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({})))))
+        Effect.provide(Origin.layer.pipe(Layer.provide(platform), Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ LANMAIL_GIT_TIMEOUT_MS: "20000" })))))
       )
       assert.match(o.commit ?? "", /^[0-9a-f]{40}$/)
       assert.isString(o.branch)
