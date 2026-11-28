@@ -7,6 +7,34 @@ export const BoxName = Schema.String.pipe(
   }))
 )
 
+/**
+ * An address: a local box (`bob`), or a box on a paired LAN node (`bob@mac`, or `bob@mac#3f9a21c0` to pick one of two
+ * nodes with the same alias).
+ */
+export const Address = Schema.String.pipe(
+  Schema.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(@[A-Za-z0-9][A-Za-z0-9._-]{0,63}(#[0-9a-f]{4,64})?)?$/, {
+    message: "Addresses are a box name, or box@node (box@node#fingerprint when two nodes share a name)"
+  }))
+)
+
+export interface ParsedAddress {
+  readonly box: string
+  /** The node alias, for a remote address. */
+  readonly node: Option.Option<string>
+  /** A fingerprint prefix that picks the node, if given. */
+  readonly fingerprint: Option.Option<string>
+}
+
+export const parseAddress = (address: string): ParsedAddress => {
+  const [box = address, rest] = Str.split(address, "@")
+  const [node, fingerprint] = rest === undefined ? [undefined, undefined] : Str.split(rest, "#")
+  return { box, node: Option.fromNullishOr(node), fingerprint: Option.fromNullishOr(fingerprint) }
+}
+export const isRemote = (address: string) => Str.includes("@")(address)
+/** The node part of a remote address ("mac" or "mac#3f9a"), used as the outbox folder name. */
+export const nodeKey = (address: string): Option.Option<string> =>
+  Str.indexOf("@")(address).pipe(Option.map((i) => address.slice(i + 1)))
+
 const HeaderValue = Schema.String.pipe(
   Schema.check(Schema.isPattern(/^[^\r\n]*$/, { message: "Header values cannot contain line breaks" }))
 )
@@ -21,10 +49,11 @@ export type Attachment = typeof Attachment.Type
 
 export class Message extends Schema.Class<Message>("lanmail/Message")({
   id: Schema.String,
-  from: BoxName,
-  /** Every box in `to` and `cc` gets its own copy with the same id. */
-  to: Schema.Array(BoxName),
-  cc: Schema.optional(Schema.Array(BoxName)),
+  /** A local box, or box@node for mail that came over the LAN. */
+  from: Address,
+  /** Every address in `to` and `cc` gets its own copy with the same id; remote ones go out through the LAN outbox. */
+  to: Schema.Array(Address),
+  cc: Schema.optional(Schema.Array(Address)),
   at: HeaderValue,
   /** The wake/list line; falls back to the text's first line. */
   subject: Schema.optional(HeaderValue),
@@ -33,7 +62,7 @@ export class Message extends Schema.Class<Message>("lanmail/Message")({
   /** The conversation chain, oldest first. */
   references: Schema.optional(Schema.Array(Schema.String)),
   /** The box replies go to, when not the sender (e.g. a lane mailing through Bob). */
-  reply_to: Schema.optional(BoxName),
+  reply_to: Schema.optional(Address),
   /** "urgent" skips the burst wait and the per-box gap (wake rule 4). */
   priority: Schema.optional(Schema.Literals(["urgent", "normal"])),
   /** "ack" never wakes anyone; it is still delivered on the next read (wake rule 5). */
@@ -47,6 +76,8 @@ export class Message extends Schema.Class<Message>("lanmail/Message")({
   received: Schema.optional(Schema.Array(HeaderValue)),
   /** Tool-filled when the message is filed as read. */
   read_at: Schema.optional(HeaderValue),
+  /** Tool-filled by the receiving LAN node: the fingerprint whose signature it checked. Marks mail that came over the network. */
+  lan_verified: Schema.optional(HeaderValue),
   /** Tool-filled trace of where the message was sent from: "origin-<key>" headers (via, host, pid, cwd, repo, ...). */
   origin: Schema.optional(Schema.Record(Schema.String, HeaderValue)),
   text: Schema.String
@@ -115,6 +146,7 @@ export const render = (message: Message): string => {
     ...Arr.map(message.attach ?? [], (a) => `attach: ${a.sha256} ${a.size} ${a.path}`),
     ...Arr.map(message.received ?? [], (r) => `received: ${r}`),
     ...header("read_at", message.read_at),
+    ...header("lan_verified", message.lan_verified),
     ...Arr.map(Record.toEntries(message.origin ?? {}), ([k, v]) => `origin-${k}: ${v}`)
   ]
   return `${Arr.join(lines, "\n")}\n\n${message.text}\n`
@@ -125,7 +157,8 @@ export const render = (message: Message): string => {
 // ---------------------------------------------------------------------------
 
 const SINGLE: ReadonlySet<string> = new Set([
-  "id", "from", "at", "subject", "thread", "in_reply_to", "reply_to", "priority", "kind", "receipt", "expires", "read_at"
+  "id", "from", "at", "subject", "thread", "in_reply_to", "reply_to", "priority", "kind", "receipt", "expires", "read_at",
+  "lan_verified"
 ])
 const splitList = (value: string) => Arr.filter(Arr.map(Str.split(value, ","), Str.trim), Str.isNonEmpty)
 

@@ -29,7 +29,7 @@ const testRules: ReadonlyArray<string> = [
 const testBanned = banned.filter(([, fix]) => testRules.includes(fix))
 
 /** Entry points may touch the process directly. */
-const allowed = new Set([join("src", "bin.ts"), join("src", "platform", "NodeHost.ts")])
+const allowed = new Set([join("src", "bin.ts"), join("src", "platform", "NodeHost.ts"), join("src", "platform", "NodeLan.ts")])
 
 const walk = (dir: string): ReadonlyArray<string> =>
   readdirSync(dir).flatMap((name) => {

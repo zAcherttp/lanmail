@@ -1,7 +1,7 @@
 import { Array as Arr, ByteSize, Clock, Config, Context, DateTime, Duration, Effect, FileSystem, Layer, Option, Path, PlatformError, Random, Record, Ref, Schedule, Schema, Stream, String as Str } from "effect"
 import { Digest } from "effect/crypto"
 import { Host } from "./Host.ts"
-import { type Attachment, BoxName, Message, isExpired, parse, recipients, render, subjectOf } from "./Message.ts"
+import { type Attachment, BoxName, Message, isExpired, isRemote, nodeKey, parse, recipients, render, subjectOf } from "./Message.ts"
 
 export class MailError extends Schema.TaggedError<MailError>()("MailError", {
   message: Schema.String
@@ -181,6 +181,11 @@ export class Mailbox extends Context.Service<Mailbox, {
   readonly forward: (options: { readonly box: string; readonly id: string; readonly to: ReadonlyArray<string>; readonly by: string }) => Effect.Effect<Message, MailError>
   /** The box folder (created if missing). */
   readonly boxPath: (box: string) => Effect.Effect<string, MailError>
+  /**
+   * Stores a message that arrived from another node into its local recipients' boxes (the addresses without "@").
+   * "duplicate" when every local recipient already has this id (a retried delivery).
+   */
+  readonly receive: (message: Message) => Effect.Effect<"stored" | "duplicate", MailError>
 }>()("lanmail/Mailbox") {
   static readonly layer = Layer.effect(
     Mailbox,
@@ -264,6 +269,18 @@ export class Mailbox extends Context.Service<Mailbox, {
         return { path: absolute, size: bytes.length, sha256 } satisfies Attachment
       })
 
+      /**
+       * Queues a message for a remote node: <root>/.lan/outbox/<node>/<id>.md. The LAN node delivers it (one copy per
+       * node, however many of its boxes are addressed).
+       */
+      const queueRemote = Effect.fnUntraced(function*(message: Message, node: string) {
+        const dir = path.join(config.root, ".lan", "outbox", node)
+        yield* fs.makeDirectory(dir, { recursive: true }).pipe(Effect.mapError(fail(`Cannot create ${dir}`)))
+        const final = path.join(dir, message.id + MESSAGE_EXT)
+        if (yield* fs.exists(final).pipe(Effect.orElseSucceed(() => false))) return
+        yield* writeAtomic(final, render(message))
+      })
+
       /** Writes a message file into one box (temp + rename). Skips a box that already holds this id. */
       const deliver = Effect.fnUntraced(function*(message: Message, box: string) {
         const { dir } = yield* boxDir(box)
@@ -308,7 +325,10 @@ export class Mailbox extends Context.Service<Mailbox, {
           text: options.text,
           ...optional
         }).pipe(Effect.mapError((e) => new MailError({ message: e.message })))
-        yield* Effect.forEach(recipients(message), (box) => deliver(message, box), { discard: true })
+        const all = recipients(message)
+        // Local boxes get their copy now; each remote node gets one outbox copy, however many of its boxes are addressed.
+        yield* Effect.forEach(Arr.filter(all, (a) => !isRemote(a)), (box) => deliver(message, box), { discard: true })
+        yield* Effect.forEach(Arr.dedupe(Arr.getSomes(Arr.map(all, nodeKey))), (node) => queueRemote(message, node), { discard: true })
         return message
       })
 
@@ -509,7 +529,15 @@ export class Mailbox extends Context.Service<Mailbox, {
 
       const boxPath = (box: string) => Effect.map(boxDir(box), (b) => b.dir)
 
-      return Mailbox.of({ config, self, send, read, peek, listBoxes, wait, tail, claim: claimIds, history, find, forward, boxPath })
+      const receive = Effect.fn("Mailbox.receive")(function*(message: Message) {
+        const locals = Arr.filter(recipients(message), (a) => !isRemote(a))
+        const seen = yield* Effect.forEach(locals, (box) => Effect.map(find(box, message.id), Option.isSome))
+        if (Arr.isReadonlyArrayNonEmpty(seen) && Arr.every(seen, (s) => s)) return "duplicate" as const
+        yield* Effect.forEach(locals, (box) => deliver(message, box), { discard: true })
+        return "stored" as const
+      })
+
+      return Mailbox.of({ config, self, send, read, peek, listBoxes, wait, tail, claim: claimIds, history, find, forward, boxPath, receive })
     })
   )
 }

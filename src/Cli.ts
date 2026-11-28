@@ -1,11 +1,17 @@
-import { Array as Arr, Clock, Config, Console, Duration, Effect, Layer, Option, type Path, Schema, Stdio, Stream, String as Str } from "effect"
+import { Array as Arr, Clock, Config, Console, Duration, Effect, Layer, Option, type Path, Schema, Stdio, Stream, String as Str, Terminal } from "effect"
 import type { Digest } from "effect/crypto"
 import { Argument, Command, Flag } from "effect/cli"
 import { formatMessage, formatMessages } from "./format.ts"
 import { Host } from "./Host.ts"
 import { MailConfig, MailError, Mailbox, type SendOptions } from "./Mailbox.ts"
 import { McpLayer } from "./Mcp.ts"
-import { type Message, recipients, subjectOf } from "./Message.ts"
+import { isRemote, type Message, nodeKey, recipients, subjectOf } from "./Message.ts"
+import { Identity, showFingerprint } from "./lan/Crypto.ts"
+import { layerHttpTransport } from "./lan/Http.ts"
+import { LanNode } from "./lan/Node.ts"
+import { findPeer, type LanConfigFile, LanStore, type Peer } from "./lan/Store.ts"
+import { DEFAULT_PORT } from "./lan/Wire.ts"
+import { serverLayer } from "./platform/NodeLan.ts"
 import { HookInput, Origin } from "./Origin.ts"
 import { awaitServer, serve, serverStatus, startServer, watchRemote } from "./Server.ts"
 import { VERSION } from "./version.ts"
@@ -30,7 +36,7 @@ const agentMail = Command.make("lanmail").pipe(
 
 /** Mailbox, WakeConfig, Presence and Origin, built from the shared flags and the environment. */
 export const servicesLayer = (overrides: { readonly root: Option.Option<string>; readonly box: Option.Option<string> }) => {
-  const mailbox = Mailbox.layer.pipe(Layer.provide(MailConfig.fromEnv(overrides)))
+  const mailbox = Mailbox.layer.pipe(Layer.provideMerge(MailConfig.fromEnv(overrides)))
   const presence = Presence.layer.pipe(Layer.provide([mailbox, WakeConfig.fromEnv]))
   return Layer.mergeAll(mailbox, WakeConfig.fromEnv, presence, Origin.layer)
 }
@@ -87,6 +93,26 @@ const readStdin = Effect.gen(function*() {
 const readText = (text: ReadonlyArray<string>) =>
   text.length === 1 && text[0] === "-" ? Effect.map(readStdin, Str.replace(/\r?\n$/, "")) : Effect.succeed(Arr.join(text, " "))
 
+/** For box@node recipients: make sure the node runs (it drains the outbox), and warn about unknown nodes. */
+const remoteNotice = (addresses: ReadonlyArray<string>) =>
+  Effect.gen(function*() {
+    const nodes = Arr.dedupe(Arr.getSomes(Arr.map(addresses, nodeKey)))
+    if (!Arr.isReadonlyArrayNonEmpty(nodes)) return
+    const mailbox = yield* Mailbox
+    const store = yield* Effect.provide(Effect.service(LanStore), LanStore.layer)
+    const config = yield* store.config.pipe(Effect.orElseSucceed(() => Option.none<LanConfigFile>()))
+    if (!Option.exists(config, (c) => c.enabled)) {
+      return yield* Console.error("warning: LAN is off (lanmail lan enable); the mail waits in the outbox")
+    }
+    const peers = yield* store.peers.pipe(Effect.orElseSucceed((): ReadonlyArray<Peer> => []))
+    yield* Effect.forEach(nodes, (node) =>
+      Effect.flatMap(Effect.option(findPeer(peers, node)), Option.match({
+        onSome: () => Effect.void,
+        onNone: () => Console.error(`warning: not paired with "${node}" (lanmail lan pair <its address>); the mail waits in the outbox`)
+      })), { discard: true })
+    yield* startServer(mailbox.config.root)
+  }).pipe(Effect.ignore)
+
 /** Sends, prints the receipt line, and warns on stderr about recipients nobody watches. */
 const sendAndReport = (base: Pick<SendOptions, "from" | "to" | "cc" | "in_reply_to" | "references">, flags: MessageFlags, text: ReadonlyArray<string>, defaults: { readonly subject?: string; readonly thread?: string } = {}) =>
   Effect.gen(function*() {
@@ -109,10 +135,11 @@ const sendAndReport = (base: Pick<SendOptions, "from" | "to" | "cc" | "in_reply_
       origin: yield* origin.trace({ via, boxDir: yield* mailbox.boxPath(base.from) })
     })
     yield* Console.log(`mail: sent to ${Arr.join(recipients(message), ", ")} (${message.id})`)
-    yield* Effect.forEach(recipients(message), (box) =>
+    yield* Effect.forEach(Arr.filter(recipients(message), (a) => !isRemote(a)), (box) =>
       presence.unwatchedWarning(box).pipe(
         Effect.flatMap(Option.match({ onNone: () => Effect.void, onSome: (w) => Console.error(`warning: ${w}`) }))
       ), { discard: true })
+    yield* remoteNotice(recipients(message))
   })
 
 const send = Command.make("send", {
@@ -300,7 +327,22 @@ const serveCommand = Command.make("serve", {
   withServices(Effect.gen(function*() {
     const envIdle = yield* Config.withDefault(Config.Int("LANMAIL_SERVER_IDLE_MS"), 300_000).pipe(Effect.orElseSucceed(() => 300_000))
     const idleMs = Option.match(idle, { onNone: () => envIdle, onSome: (s) => s * 1000 })
-    const outcome = yield* Effect.scoped(serve({ idleMs })).pipe(Effect.provide(WakeHub.layer))
+    const root = (yield* Mailbox).config.root
+    const lanConfig = yield* Effect.flatMap(Effect.service(LanStore), (s) => s.config).pipe(
+      Effect.provide(LanStore.layer),
+      Effect.orElseSucceed(() => Option.none<LanConfigFile>())
+    )
+    const lanOn = Option.filter(lanConfig, (c) => c.enabled)
+    // With LAN on, this server is also the node: it stays up (no idle exit) to receive mail and drain the outbox.
+    const wake = Effect.scoped(serve({ idleMs: Option.isSome(lanOn) ? Number.POSITIVE_INFINITY : idleMs })).pipe(Effect.provide(WakeHub.layer))
+    const node = Option.match(lanOn, {
+      onNone: () => Effect.never,
+      onSome: (c) =>
+        Effect.flatMap(Effect.service(LanNode), (n) =>
+          Effect.all([Layer.launch(serverLayer(c.port)), n.runOutbox], { concurrency: "unbounded", discard: true })
+        ).pipe(Effect.provide(lanLayer(root)))
+    })
+    const outcome = yield* Effect.raceFirst(wake, node)
     if (outcome === "already-running") yield* Console.error("lanmail: a server already runs for this root")
   }))).pipe(Command.withDescription("Run the shared wake server for the root (watch starts it on its own)"))
 
@@ -313,6 +355,160 @@ const serverStatusCommand = Command.make("status", {}, () =>
 const serverCommand = Command.make("server").pipe(
   Command.withDescription("The shared wake server"),
   Command.withSubcommands([serverStatusCommand])
+)
+
+
+// ---------------------------------------------------------------------------
+// lan: networking between machines (off by default)
+// ---------------------------------------------------------------------------
+
+/** The LAN node for a root, as the CLI uses it (pairing, status). The node's server runs inside `serve`. */
+export const lanLayer = (root: string) =>
+  LanNode.layer.pipe(Layer.provideMerge(Layer.mergeAll(LanStore.layer, Identity.layer(root), layerHttpTransport)))
+
+const withLan = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  withServices(Effect.gen(function*() {
+    const root = (yield* Mailbox).config.root
+    return yield* Effect.provide(effect, lanLayer(root))
+  }))
+
+/** "mac", "mac:53320", "192.168.1.20", "[fe80::1]:53320", or a paired node's alias. */
+const endpointOf = (target: string) =>
+  Effect.gen(function*() {
+    const store = yield* LanStore
+    const known = yield* Effect.option(findPeer(yield* store.peers, target))
+    if (Option.isSome(known)) return { host: known.value.host, port: known.value.port }
+    const m = /^\[?([^\]]+?)\]?(?::(\d+))?$/.exec(target)
+    return { host: m?.[1] ?? target, port: m?.[2] === undefined ? DEFAULT_PORT : Number(m[2]) }
+  })
+
+const sanitizeAlias = (name: string) =>
+  Str.toLowerCase(name).replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 64) || "node"
+
+const lanEnable = Command.make("enable", {
+  alias: Flag.String("alias").pipe(Flag.withDescription("This machine's name on the LAN (default: its hostname)"), Flag.optional),
+  port: Flag.Int("port").pipe(Flag.withDescription("UDP + TCP port (default 53320)"), Flag.withDefault(DEFAULT_PORT))
+}, ({ alias, port }) =>
+  withLan(Effect.gen(function*() {
+    const host = yield* Host
+    const store = yield* LanStore
+    const identity = yield* Identity
+    const name = Option.getOrElse(alias, () => sanitizeAlias(host.hostname))
+    yield* store.setConfig({ enabled: true, alias: name, port })
+    const root = (yield* Mailbox).config.root
+    yield* startServer(root)
+    yield* Console.log(`LAN on: this machine is "${name}", fingerprint ${showFingerprint(identity.fingerprint)}, port ${port}.`)
+    yield* Console.log(`Pair with another machine: lanmail lan pair <its address>. Mail it as box@<its name>.`)
+    if (host.platform === "win32") {
+      yield* Console.log(`Windows: allow node on Private networks when asked, or as administrator:\n  netsh advfirewall firewall add rule name="lanmail" dir=in action=allow protocol=TCP localport=${port} profile=private`)
+    }
+  }))).pipe(Command.withDescription("Turn LAN mail on for this root (one root per machine); starts the node"))
+
+const lanDisable = Command.make("disable", {}, () =>
+  withLan(Effect.gen(function*() {
+    const store = yield* LanStore
+    const current = yield* store.config
+    if (Option.isSome(current)) yield* store.setConfig({ ...current.value, enabled: false })
+    yield* Console.log("LAN off. Peers stay pinned; mail to box@node waits in the outbox until it's on again.")
+  }))).pipe(Command.withDescription("Turn LAN mail off (lanmail is then exactly the local tool)"))
+
+const lanStatus = Command.make("status", {}, () =>
+  withLan(Effect.gen(function*() {
+    const store = yield* LanStore
+    const identity = yield* Identity
+    const node = yield* LanNode
+    const config = yield* store.config
+    const peers = yield* store.peers
+    const pending = yield* store.pending
+    const outbox = yield* node.outbox
+    yield* Console.log(Option.match(config, {
+      onNone: () => "LAN: off (lanmail lan enable)",
+      onSome: (c) => `LAN: ${c.enabled ? "on" : "off"} as "${c.alias}" on port ${c.port}, fingerprint ${showFingerprint(identity.fingerprint)}`
+    }))
+    yield* Console.log(Arr.isReadonlyArrayNonEmpty(peers)
+      ? Arr.join(Arr.map(peers, (p) => {
+        const waiting = Option.getOrElse(Option.map(Arr.findFirst(outbox, (o) => o.node === p.alias), (o) => o.count), () => 0)
+        return `  ${p.alias}\t${showFingerprint(p.fingerprint)}\t${p.host}:${p.port}${waiting > 0 ? `\t${waiting} waiting` : ""}`
+      }), "\n")
+      : "  no paired machines")
+    if (Arr.isReadonlyArrayNonEmpty(pending)) yield* Console.log(`  ${pending.length} pairing request(s): lanmail lan pending`)
+  }))).pipe(Command.withDescription("This node, its paired machines and their outboxes"))
+
+const lanPair = Command.make("pair", {
+  target: Argument.String("address").pipe(Argument.withDescription("The other machine: host or IP, optionally :port"))
+}, ({ target }) =>
+  withLan(Effect.gen(function*() {
+    const node = yield* LanNode
+    const me = yield* node.info
+    const to = yield* endpointOf(target)
+    const { info, code } = yield* node.requestPair(to)
+    yield* Console.log(`Pairing with "${info.alias}" (${showFingerprint(info.fingerprint)}) at ${to.host}:${to.port}`)
+    yield* Console.log(`Code: ${code}`)
+    yield* Console.log(`On ${info.alias}, check that it shows the same code, then accept there: lanmail lan accept ${me.alias}`)
+    yield* Console.log("Waiting up to 5 minutes...")
+    const peer = yield* node.awaitPaired(to, info, Duration.minutes(5))
+    yield* Console.log(`Paired with "${peer.alias}". Mail it as box@${peer.alias}.`)
+  }))).pipe(Command.withDescription("Pair with another machine: both show a 6-digit code; accept on the other machine (Match and click)"))
+
+const lanPending = Command.make("pending", {}, () =>
+  withLan(Effect.gen(function*() {
+    const pending = yield* (yield* LanNode).pending
+    yield* Console.log(Arr.isReadonlyArrayNonEmpty(pending)
+      ? Arr.join(Arr.map(pending, (p) => `  ${p.alias}\t${showFingerprint(p.fingerprint)}\t${p.host}:${p.port}\tcode ${p.code}`), "\n")
+      : "No pairing requests.")
+  }))).pipe(Command.withDescription("Pairing requests waiting for you, with their codes"))
+
+const lanAccept = Command.make("accept", {
+  name: Argument.String("name").pipe(Argument.withDescription("The requesting machine's name or fingerprint")),
+  yes: Flag.Boolean("yes").pipe(Flag.withDescription("Accept without asking (needs --i-am-human)"), Flag.withDefault(false)),
+  human: Flag.Boolean("i-am-human").pipe(Flag.withDescription("Confirms a person, not an agent, is accepting"), Flag.withDefault(false))
+}, ({ name, yes, human }) =>
+  withLan(Effect.gen(function*() {
+    const node = yield* LanNode
+    const stdio = yield* Stdio.Stdio
+    const request = yield* Effect.flatMap(node.pending, (all) =>
+      Effect.fromOption(Arr.findFirst(all, (p) => p.alias === name || p.fingerprint.startsWith(name))).pipe(
+        Effect.mapError(() => new MailError({ message: `No pairing request from "${name}" (lanmail lan pending)` }))
+      ))
+    const agentBox = yield* Config.option(Config.String("LANMAIL_BOX")).pipe(Effect.orElseSucceed(() => Option.none<string>()))
+    if (Option.isSome(agentBox)) yield* Console.error("warning: LANMAIL_BOX is set; only a person should accept pairings, never an agent.")
+    yield* Console.log(`Request from "${request.alias}" (${showFingerprint(request.fingerprint)}) at ${request.host}:${request.port}`)
+    const confirmed = yield* Effect.gen(function*() {
+      if (yes) {
+        if (!human) return yield* new MailError({ message: "--yes needs --i-am-human: pairing is for people, not agents" })
+        return true
+      }
+      if (!(yield* stdio.stdinIsTerminal)) {
+        return yield* new MailError({ message: "accept asks you to match the code; run it in a terminal (or --yes --i-am-human)" })
+      }
+      yield* Console.log(`Code ${request.code}: same as on ${request.alias}? [y/N]`)
+      const answer = yield* (yield* Terminal.Terminal).readLine.pipe(Effect.orElseSucceed(() => ""))
+      return Str.startsWith("y")(Str.toLowerCase(Str.trim(answer)))
+    })
+    if (!confirmed) return yield* Console.log("Not accepted. (lanmail lan reject to drop the request.)")
+    const peer = yield* node.accept(request.fingerprint)
+    yield* Console.log(`Paired with "${peer.alias}". Mail it as box@${peer.alias}.`)
+  }))).pipe(Command.withDescription("Accept a pairing request after checking its code matches (the click in Match and click)"))
+
+const lanReject = Command.make("reject", {
+  name: Argument.String("name").pipe(Argument.withDescription("The requesting machine's name or fingerprint"))
+}, ({ name }) =>
+  withLan(Effect.gen(function*() {
+    yield* (yield* LanNode).reject(name)
+    yield* Console.log(`Dropped the request from "${name}".`)
+  }))).pipe(Command.withDescription("Drop a pairing request"))
+
+const lanForget = Command.make("forget", {
+  name: Argument.String("name").pipe(Argument.withDescription("A paired machine's name or fingerprint"))
+}, ({ name }) =>
+  withLan(Effect.gen(function*() {
+    yield* (yield* LanNode).forget(name)
+    yield* Console.log(`Unpaired "${name}". Its mail is refused from now on.`)
+  }))).pipe(Command.withDescription("Unpair a machine"))
+
+const lan = Command.make("lan").pipe(
+  Command.withDescription("Mail between machines on the LAN (off by default)"),
+  Command.withSubcommands([lanEnable, lanDisable, lanStatus, lanPair, lanPending, lanAccept, lanReject, lanForget])
 )
 
 const mcp = Command.make("mcp", {}, () =>
@@ -384,6 +580,6 @@ const hook = Command.make("hook").pipe(
 )
 
 export const cli = agentMail.pipe(
-  Command.withSubcommands([send, reply, forward, show, read, peek, ls, history, boxes, wait, tail, watch, serveCommand, serverCommand, mcp, hook]),
+  Command.withSubcommands([send, reply, forward, show, read, peek, ls, history, boxes, wait, tail, watch, serveCommand, serverCommand, lan, mcp, hook]),
   Command.run({ version: VERSION })
 )

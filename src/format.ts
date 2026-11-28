@@ -9,6 +9,7 @@ export const summaryLine = (m: Message): string =>
   Arr.join([
     `=== ${m.id}`,
     `from ${m.from}`,
+    ...(m.lan_verified === undefined ? [] : ["[remote]"]),
     ...(Arr.isReadonlyArrayNonEmpty(m.cc ?? []) || m.to.length > 1 ? [`to ${Arr.join(recipients(m), ", ")}`] : []),
     subjectOf(m),
     ...(m.priority === "urgent" ? ["[urgent]"] : []),
