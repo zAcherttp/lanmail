@@ -1,10 +1,9 @@
-import { Array as Arr, Effect, Layer, Logger, Option, Schema } from "effect"
+import { Array as Arr, Effect, Layer, Option, Schema } from "effect"
 import { McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effect/ai"
-import { NodeServices, NodeStdio } from "@effect/platform-node"
-import { formatMessages } from "./format.ts"
+import { formatMessage, formatMessages } from "./format.ts"
 import { MailError, Mailbox } from "./Mailbox.ts"
 import { BoxName, Message, recipients, subjectOf } from "./Message.ts"
-import { originFor } from "./Origin.ts"
+import { Origin } from "./Origin.ts"
 import { VERSION } from "./version.ts"
 import { Presence } from "./Wake.ts"
 
@@ -25,7 +24,7 @@ const sendFields = {
 }
 
 const Send = Tool.make("send", {
-  description: "Send a message. Your own box is the sender. Every box in to and cc gets a copy with the same id.",
+  description: "Send a message. Your own box is the sender; the tool fills id, time and origin. Every box in to and cc gets a copy.",
   parameters: Schema.Struct({
     to: Boxes.annotate({ description: "Recipient box, or several, e.g. 'bob' or ['lane-a','lane-b']" }),
     cc: Schema.optional(Schema.Array(BoxName)).annotate({ description: "More boxes that get the same message" }),
@@ -59,7 +58,7 @@ const Forward = Tool.make("forward", {
 })
 
 const Read = Tool.make("read", {
-  description: "Return your new mail, oldest first, and file it as read. Call at the start of every turn.",
+  description: "Return your new mail (clean view: summary line + text), oldest first, and file it as read. Call at the start of every turn.",
   success: Messages,
   failure: MailError,
   failureMode: "return"
@@ -68,6 +67,14 @@ const Read = Tool.make("read", {
 const Peek = Tool.make("peek", {
   description: "Return your new mail without filing it.",
   success: Messages,
+  failure: MailError,
+  failureMode: "return"
+})
+
+const Show = Tool.make("show", {
+  description: "Show one message in your box with every header (origin, references, attachments, read_at).",
+  parameters: Schema.Struct({ id: Schema.String }),
+  success: Message,
   failure: MailError,
   failureMode: "return"
 })
@@ -104,9 +111,9 @@ const Wait = Tool.make("wait", {
   failureMode: "return"
 })
 
-export const MailToolkit = Toolkit.make(Send, Reply, Forward, Read, Peek, History, ListBoxes, Wait)
+export const MailToolkit = Toolkit.make(Send, Reply, Forward, Read, Peek, Show, History, ListBoxes, Wait)
 
-type SendArgs = {
+interface SendArgs {
   readonly text: string
   readonly subject?: string | undefined
   readonly thread?: string | undefined
@@ -118,26 +125,44 @@ type SendArgs = {
   readonly reply_to?: string | undefined
 }
 
+interface Threading {
+  readonly in_reply_to?: string
+  readonly references?: ReadonlyArray<string>
+  readonly thread?: string
+}
+
 export const MailToolkitLayer = MailToolkit.toLayer(Effect.gen(function*() {
   const mailbox = yield* Mailbox
   const presence = yield* Presence
+  const origin = yield* Origin
 
   const via = Effect.gen(function*() {
     const context = yield* McpSchema.McpRequestContext
-    const client = context.clientInfo ? `${context.clientInfo.name}/${context.clientInfo.version}` : "unknown-client"
+    const client = Option.match(Option.fromNullishOr(context.clientInfo), {
+      onNone: () => "unknown-client",
+      onSome: (c) => `${c.name}/${c.version}`
+    })
     return `${client} via agent-mail-mcp/${VERSION}`
   })
 
-  const deliver = Effect.fnUntraced(function*(from: string, to: ReadonlyArray<string>, cc: ReadonlyArray<string> | undefined, args: SendArgs, extra: { readonly in_reply_to?: string; readonly references?: ReadonlyArray<string>; readonly thread?: string } = {}) {
+  const deliver = Effect.fnUntraced(function*(from: string, to: ReadonlyArray<string>, cc: ReadonlyArray<string> | undefined, args: SendArgs, threading: Threading = {}) {
+    const trace = yield* origin.trace({ via: yield* via, boxDir: yield* mailbox.boxPath(from) })
     const message = yield* mailbox.send({
-      from, to, cc, text: args.text, subject: args.subject, thread: args.thread ?? extra.thread,
-      in_reply_to: extra.in_reply_to, references: extra.references, reply_to: args.reply_to,
+      from, to, cc, text: args.text, subject: args.subject, thread: args.thread ?? threading.thread,
+      in_reply_to: threading.in_reply_to, references: threading.references, reply_to: args.reply_to,
       priority: args.urgent ? "urgent" : undefined, kind: args.ack ? "ack" : undefined,
       receipt: args.receipt ? "read" : undefined, expires: args.expires, attach: args.attach,
-      origin: originFor({ via: yield* via, boxDir: yield* mailbox.boxPath(from) })
+      origin: trace
     })
     const warnings = Arr.getSomes(yield* Effect.forEach(recipients(message), presence.unwatchedWarning))
-    return { id: message.id, to: recipients(message), ...(warnings.length > 0 ? { warnings } : {}) }
+    return { id: message.id, to: recipients(message), ...(Arr.isReadonlyArrayNonEmpty(warnings) ? { warnings } : {}) }
+  })
+
+  const findOwn = Effect.fnUntraced(function*(id: string) {
+    const me = yield* mailbox.self
+    const found = yield* mailbox.find(me, id)
+    if (Option.isNone(found)) return yield* new MailError({ message: `No message ${id} in box ${me}` })
+    return { me, message: found.value }
   })
 
   return MailToolkit.of({
@@ -146,12 +171,9 @@ export const MailToolkitLayer = MailToolkit.toLayer(Effect.gen(function*() {
       return yield* deliver(yield* mailbox.self, to, args.cc, args)
     }),
     reply: Effect.fn("tool.reply")(function*(args) {
-      const me = yield* mailbox.self
-      const original = yield* mailbox.find(me, args.id)
-      if (Option.isNone(original)) return yield* new MailError({ message: `No message ${args.id} in box ${me}` })
-      const m = original.value
+      const { me, message: m } = yield* findOwn(args.id)
       const to = [m.reply_to ?? m.from]
-      const cc = args.all ? recipients(m).filter((b) => b !== me && !to.includes(b)) : undefined
+      const cc = args.all ? Arr.filter(recipients(m), (b) => b !== me && !Arr.contains(to, b)) : undefined
       return yield* deliver(me, to, cc, { ...args, subject: args.subject ?? `Re: ${subjectOf(m)}` }, {
         in_reply_to: m.id,
         references: [...(m.references ?? []), m.id],
@@ -162,13 +184,16 @@ export const MailToolkitLayer = MailToolkit.toLayer(Effect.gen(function*() {
       const me = yield* mailbox.self
       const boxes = typeof to === "string" ? [to] : to
       const relayed = yield* mailbox.forward({ box: me, id, to: boxes, by: me })
-      return { id: relayed.id, to: [...boxes] }
+      return { id: relayed.id, to: boxes }
     }),
     read: Effect.fn("tool.read")(function*() {
       return yield* mailbox.read(yield* mailbox.self)
     }),
     peek: Effect.fn("tool.peek")(function*() {
       return yield* mailbox.peek(yield* mailbox.self)
+    }),
+    show: Effect.fn("tool.show")(function*({ id }) {
+      return (yield* findOwn(id)).message
     }),
     history: Effect.fn("tool.history")(function*({ last }) {
       return yield* mailbox.history(yield* mailbox.self, last ?? 10)
@@ -182,8 +207,9 @@ export const MailToolkitLayer = MailToolkit.toLayer(Effect.gen(function*() {
 }))
 
 const asText = (messages: ReadonlyArray<Message>) => [{ type: "text" as const, text: formatMessages(messages) }]
+const asFull = (message: Message) => [{ type: "text" as const, text: formatMessage(message, true) }]
 
-/** The MCP server over stdio. Needs Mailbox and Presence; logs go to stderr so stdout stays pure JSON-RPC. */
+/** The MCP server over stdio. Needs Mailbox, Presence, Origin and Stdio (from the entry point). */
 export const McpLayer = (version: string) =>
   McpServer.layerStdio({
     name: "agent-mail",
@@ -192,9 +218,6 @@ export const McpLayer = (version: string) =>
       "Call read at the start of each turn; use wait to block until a reply arrives; reply keeps threads together.",
     protocols: [McpProtocol.v2025_11_25, McpProtocol.v2025_06_18, McpProtocol.v2025_03_26, McpProtocol.v2024_11_05],
     registrations: McpServer.toolkit(MailToolkit, {
-      content: { read: asText, peek: asText, wait: asText, history: asText }
+      content: { read: asText, peek: asText, wait: asText, history: asText, show: asFull }
     }).pipe(Layer.provide(MailToolkitLayer))
-  }).pipe(
-    Layer.provide([NodeStdio.layer, NodeServices.layer]),
-    Layer.provide(Layer.succeed(Logger.LogToStderr, true))
-  )
+  })

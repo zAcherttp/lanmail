@@ -2,12 +2,13 @@ import { assert, describe, it } from "@effect/vitest"
 import { NodeServices } from "@effect/platform-node"
 import { Array as Arr, Effect, Exit, Fiber, FileSystem, Layer, Path, Stream } from "effect"
 import { MailConfig, Mailbox } from "../src/Mailbox.ts"
+import { platform } from "./support.ts"
 
 /** A fresh Mailbox over a root. Each call builds a separate instance, like a separate process. */
 const mailboxLayer = (root: string, box?: string) =>
   Mailbox.layer.pipe(
     Layer.provide(MailConfig.make({ root, pollInterval: 100, ...(box === undefined ? {} : { box }) })),
-    Layer.provide(NodeServices.layer)
+    Layer.provide(platform)
   )
 
 const withRoot = <A, E, R>(f: (root: string) => Effect.Effect<A, E, R>) =>
@@ -182,7 +183,7 @@ describe("Mailbox", () => {
         const mailbox = yield* Mailbox
         for (const bad of ["../x", "a/b", "a\\b", "", ".hidden", "C:"]) {
           const exit = yield* Effect.exit(mailbox.send({ from: "a", to: bad, text: "no" }))
-          assert.isTrue(Exit.isFailure(exit), `accepted ${JSON.stringify(bad)}`)
+          assert.isTrue(Exit.isFailure(exit), `accepted "${bad}"`)
         }
       }).pipe(inBox(root))
     ))

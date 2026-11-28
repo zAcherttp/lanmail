@@ -2,15 +2,16 @@ import { assert, describe, it } from "@effect/vitest"
 import { NodeServices } from "@effect/platform-node"
 import { Effect, Exit, FileSystem, Layer, Scope, Stream } from "effect"
 import { MailConfig, Mailbox } from "../src/Mailbox.ts"
+import { platform } from "./support.ts"
 import { type WakeEvent, type WakeSettings, Presence, WakeConfig, WakeHub } from "../src/Wake.ts"
 
 const fast: Partial<WakeSettings> = { quietMs: 300, burstCapMs: 2000, minGapMs: 600, heartbeatMs: 200, lockExpiryMs: 1000 }
 
 const services = (root: string, settings: Partial<WakeSettings> = fast) => {
-  const mailbox = Mailbox.layer.pipe(Layer.provide(MailConfig.make({ root, pollInterval: 100 })), Layer.provide(NodeServices.layer))
+  const mailbox = Mailbox.layer.pipe(Layer.provide(MailConfig.make({ root, pollInterval: 100 })), Layer.provide(platform))
   const wake = WakeConfig.make(settings)
-  const presence = Presence.layer.pipe(Layer.provide([mailbox, wake, NodeServices.layer]))
-  const base = Layer.mergeAll(mailbox, wake, presence, NodeServices.layer)
+  const presence = Presence.layer.pipe(Layer.provide([mailbox, wake, platform]))
+  const base = Layer.mergeAll(mailbox, wake, presence, platform)
   return Layer.mergeAll(base, WakeHub.layer.pipe(Layer.provide(base)))
 }
 
@@ -57,7 +58,8 @@ describe("WakeHub (the shared server's engine)", () => {
       Effect.gen(function*() {
         const hub = yield* WakeHub
         const scope = yield* Scope.make()
-        yield* hub.subscribe("bob").pipe(Scope.provide(scope))
+        const held = yield* hub.subscribe("bob").pipe(Scope.provide(scope))
+        assert.isDefined(held)
         const second = yield* Effect.exit(Effect.scoped(hub.subscribe("bob")))
         assert.isTrue(Exit.isFailure(second))
         yield* Scope.close(scope, Exit.void)

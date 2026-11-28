@@ -1,8 +1,7 @@
-import { hostname } from "node:os"
-import { randomBytes } from "node:crypto"
-import { type Cause, Clock, Config, Context, type Duration, Effect, FileSystem, Layer, Option, Path, Queue, Ref, Schedule, Schema, Stream } from "effect"
+import { Array as Arr, type Cause, Clock, Config, Context, type Duration, Effect, FileSystem, Layer, Option, Path, Queue, Random, Record, Ref, Schedule, Schema, type Scope, Stream, String as Str } from "effect"
+import { Host } from "./Host.ts"
 import { MailError, Mailbox } from "./Mailbox.ts"
-import { type Message, isAck, isUrgent, subjectOf } from "./Message.ts"
+import { type Message, isAck, isUrgent } from "./Message.ts"
 
 /**
  * Wake rules (agent-mail-wake-debate.md, approved 2026-11-28). Every number is configurable; these are the defaults.
@@ -49,7 +48,7 @@ export const defaultWakeSettings: WakeSettings = {
   stopBlocks: 3
 }
 
-const envNames: Record<keyof WakeSettings, string> = {
+const envNames: { readonly [K in keyof WakeSettings]: string } = {
   quietMs: "AGENT_MAIL_WAKE_QUIET_MS",
   burstCapMs: "AGENT_MAIL_WAKE_BURST_CAP_MS",
   minGapMs: "AGENT_MAIL_WAKE_MIN_GAP_MS",
@@ -68,13 +67,10 @@ export class WakeConfig extends Context.Service<WakeConfig, WakeSettings>()("age
   /** Defaults, each overridable by its AGENT_MAIL_* variable (see README). */
   static readonly fromEnv = Layer.effect(
     WakeConfig,
-    Effect.gen(function*() {
-      const settings: Record<string, number> = { ...defaultWakeSettings }
-      for (const key of Object.keys(envNames) as Array<keyof WakeSettings>) {
-        settings[key] = yield* Config.withDefault(Config.Int(envNames[key]), defaultWakeSettings[key])
-      }
-      return WakeConfig.of(settings as unknown as WakeSettings)
-    }).pipe(Effect.mapError((e) => new MailError({ message: String(e) })))
+    Config.all(Record.map(envNames, (name, key) => Config.withDefault(Config.Int(name), defaultWakeSettings[key]))).pipe(
+      Effect.map((settings) => WakeConfig.of(settings)),
+      Effect.mapError((e) => new MailError({ message: String(e) }))
+    )
   )
 
   static readonly make = (overrides: Partial<WakeSettings> = {}) =>
@@ -123,40 +119,37 @@ export type Plan =
 export const pairKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`)
 
 const recent = (times: ReadonlyArray<number> | undefined, now: number, windowMs: number) =>
-  (times ?? []).filter((t) => now - t < windowMs).length
+  Arr.filter(times ?? [], (t) => now - t < windowMs).length
+
+const byId = (a: PendingMail, b: PendingMail) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
 
 export const plan = (input: PlanInput): Plan => {
   const { now, settings: s } = input
   // Rule 5: acks never wake.
-  const wakeable = input.pending.filter((m) => !m.ack)
+  const wakeable = Arr.filter(input.pending, (m) => !m.ack)
   if (wakeable.length === 0) return { _tag: "Hold", reason: "empty" }
   // Rule 2: a busy session gets its mail from the Stop hook.
   if (input.busy) return { _tag: "Hold", reason: "busy" }
   // Rule 5: pairs over their limit are held until the window frees up.
-  const allowed = wakeable.filter((m) =>
+  const allowed = Arr.filter(wakeable, (m) =>
     recent(input.pairWakes.get(pairKey(input.box, m.from)), now, s.pairWindowMs) < s.pairMax
   )
   if (allowed.length === 0) return { _tag: "Hold", reason: "pair-limit" }
   // Rule 4: urgent skips rules 1 and 7.
-  const urgent = allowed.some((m) => m.urgent)
+  const urgent = Arr.some(allowed, (m) => m.urgent)
   if (!urgent) {
     // Rule 7: minimum gap between wakes for one box.
     if (input.lastWakeAt !== undefined && now - input.lastWakeAt < s.minGapMs) return { _tag: "Hold", reason: "gap" }
     // Rule 1: wait for the burst to finish, but not past the cap.
-    const first = Math.min(...allowed.map((m) => m.observedAt))
-    const last = Math.max(...allowed.map((m) => m.observedAt))
-    if (now - last < s.quietMs && now - first < s.burstCapMs) return { _tag: "Hold", reason: "burst" }
+    const seen = Arr.map(allowed, (m) => m.observedAt)
+    if (now - Math.max(...seen) < s.quietMs && now - Math.min(...seen) < s.burstCapMs) return { _tag: "Hold", reason: "burst" }
   }
-  // Rule 3: deliver in full up to the caps, oldest first.
-  const ordered = [...allowed].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-  const ids: Array<string> = []
-  let chars = 0
-  for (const m of ordered) {
-    if (ids.length >= s.maxMessages || chars + m.chars > s.maxChars) break
-    ids.push(m.id)
-    chars += m.chars
-  }
-  const truncated = ids.length === 0 ? ordered[0]!.id : undefined
+  // Rule 3: deliver in full up to the caps, oldest first (the longest prefix that fits).
+  const ordered = Arr.sort(allowed, byId)
+  const totals = Arr.drop(Arr.scan(ordered, 0, (sum, m) => sum + m.chars), 1)
+  const fits = Arr.takeWhile(Arr.zip(ordered, totals), ([, total], i) => i < s.maxMessages && total <= s.maxChars)
+  const ids = Arr.map(fits, ([m]) => m.id)
+  const truncated = ids.length > 0 ? undefined : Option.getOrUndefined(Option.map(Arr.head(ordered), (m) => m.id))
   return { _tag: "Wake", ids, more: ordered.length - ids.length - (truncated ? 1 : 0), truncated, urgent }
 }
 
@@ -166,18 +159,14 @@ export const plan = (input: PlanInput): Plan => {
 
 const SessionState = Schema.Struct({ state: Schema.Literals(["busy", "idle"]), at: Schema.Number })
 const LockFile = Schema.Struct({ nonce: Schema.String, pid: Schema.Number, host: Schema.String, at: Schema.Number })
-const decodeState = Schema.decodeUnknownOption(Schema.fromJsonString(SessionState))
-const decodeLock = Schema.decodeUnknownOption(Schema.fromJsonString(LockFile))
-
-/** Whether a process on this machine is still running (a crashed watcher's lock is stale at once). */
-const isAlive = (pid: number) => {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (e) {
-    return (e as { code?: string }).code === "EPERM"
-  }
-}
+type LockFile = typeof LockFile.Type
+const StateJson = Schema.fromJsonString(SessionState)
+const LockJson = Schema.fromJsonString(LockFile)
+const decodeState = Schema.decodeUnknownOption(StateJson)
+const decodeLock = Schema.decodeUnknownOption(LockJson)
+const encodeState = Schema.encodeSync(StateJson)
+const encodeLock = Schema.encodeSync(LockJson)
+const decodeCount = Schema.decodeUnknownOption(Schema.NumberFromString)
 
 export class WatcherBusy extends Schema.TaggedError<WatcherBusy>()("WatcherBusy", {
   message: Schema.String
@@ -191,7 +180,7 @@ export class Presence extends Context.Service<Presence, {
   /** A warning for send when the recipient shows no sign of life recently, if any. */
   readonly unwatchedWarning: (box: string) => Effect.Effect<Option.Option<string>, MailError>
   /** Holds the box's watcher lock for the scope, with a heartbeat. Fails with WatcherBusy if another watcher holds it. */
-  readonly lock: (box: string) => Effect.Effect<void, MailError | WatcherBusy, import("effect").Scope.Scope>
+  readonly lock: (box: string) => Effect.Effect<void, MailError | WatcherBusy, Scope.Scope>
   readonly stopBlocks: (box: string) => Effect.Effect<number, MailError>
   readonly setStopBlocks: (box: string, n: number) => Effect.Effect<void, MailError>
 }>()("agent-mail/Presence") {
@@ -202,19 +191,20 @@ export class Presence extends Context.Service<Presence, {
       const path = yield* Path.Path
       const mailbox = yield* Mailbox
       const settings = yield* WakeConfig
+      const host = yield* Host
 
       const fail = (what: string) => (e: unknown) => new MailError({ message: `${what}: ${e instanceof Error ? e.message : String(e)}` })
       const fileIn = (box: string, name: string) => Effect.map(mailbox.boxPath(box), (dir) => path.join(dir, name))
       const readText = (file: string) => fs.readFileString(file).pipe(Effect.option)
-      const writeAtomic = (file: string, content: string) => {
-        const temp = `${file}.${randomBytes(4).toString("hex")}.tmp`
-        return fs.writeFileString(temp, content).pipe(
+      const writeAtomic = Effect.fnUntraced(function*(file: string, content: string) {
+        const temp = `${file}.${(yield* Random.nextIntBetween(0, 0xffffff)).toString(16)}.tmp`
+        yield* fs.writeFileString(temp, content).pipe(
           Effect.andThen(fs.rename(temp, file).pipe(
             Effect.retry({ while: (e) => e.reason._tag === "PermissionDenied" || e.reason._tag === "Busy", times: 12, schedule: Schedule.exponential("5 millis", 1.6) })
           )),
           Effect.mapError(fail(`Cannot write ${file}`))
         )
-      }
+      })
 
       const readState = (box: string) =>
         Effect.flatMap(fileIn(box, ".state"), (f) => Effect.map(readText(f), Option.flatMap(decodeState)))
@@ -223,7 +213,7 @@ export class Presence extends Context.Service<Presence, {
 
       const setState = Effect.fn("Presence.setState")(function*(box: string, state: "busy" | "idle") {
         const at = yield* Clock.currentTimeMillis
-        yield* writeAtomic(yield* fileIn(box, ".state"), JSON.stringify({ state, at }))
+        yield* writeAtomic(yield* fileIn(box, ".state"), encodeState({ state, at }))
       })
 
       const isBusy = Effect.fn("Presence.isBusy")(function*(box: string) {
@@ -239,7 +229,7 @@ export class Presence extends Context.Service<Presence, {
         const state = yield* readState(box)
         const lock = yield* readLock(yield* fileIn(box, ".watch.lock"))
         const times = [...Option.toArray(Option.map(state, (s) => s.at)), ...Option.toArray(Option.map(lock, (l) => l.at))]
-        return times.length === 0 ? Option.none<number>() : Option.some(Math.max(...times))
+        return Arr.isReadonlyArrayNonEmpty(times) ? Option.some(Math.max(...times)) : Option.none<number>()
       })
 
       const unwatchedWarning = Effect.fn("Presence.unwatchedWarning")(function*(box: string) {
@@ -254,10 +244,18 @@ export class Presence extends Context.Service<Presence, {
         })
       })
 
+      /** A lock is abandoned when its heartbeat is old, or its process on this machine is gone. */
+      const isAbandoned = (holder: LockFile) =>
+        Effect.gen(function*() {
+          const now = yield* Clock.currentTimeMillis
+          if (now - holder.at > settings.lockExpiryMs) return true
+          return holder.host === host.hostname && !(yield* host.isAlive(holder.pid))
+        })
+
       const lock = Effect.fn("Presence.lock")(function*(box: string) {
         const file = yield* fileIn(box, ".watch.lock")
-        const nonce = randomBytes(8).toString("hex")
-        const body = (at: number) => JSON.stringify({ nonce, pid: process.pid, host: hostname(), at })
+        const nonce = (yield* Random.nextIntBetween(0, Number.MAX_SAFE_INTEGER)).toString(36)
+        const body = (at: number) => encodeLock({ nonce, pid: host.pid, host: host.hostname, at })
         const tryCreate = Effect.gen(function*() {
           const at = yield* Clock.currentTimeMillis
           return yield* fs.writeFileString(file, body(at), { flag: "wx" }).pipe(
@@ -266,40 +264,34 @@ export class Presence extends Context.Service<Presence, {
             Effect.mapError(fail(`Cannot lock ${file}`))
           )
         })
-        let won = yield* tryCreate
-        if (!won) {
+        const takeOver = Effect.gen(function*() {
           const holder = yield* readLock(file)
-          const now = yield* Clock.currentTimeMillis
-          const stale = Option.match(holder, {
-            onNone: () => true,
-            onSome: (h) => now - h.at > settings.lockExpiryMs || (h.host === hostname() && !isAlive(h.pid))
-          })
-          if (!stale) {
-            const h = Option.getOrThrow(holder)
-            return yield* new WatcherBusy({ message: `Box "${box}" already has a watcher (pid ${h.pid} on ${h.host}); use "tail --keep" for a read-only view` })
+          const abandoned = yield* Option.match(holder, { onNone: () => Effect.succeed(true), onSome: isAbandoned })
+          if (!abandoned) {
+            const h = Option.match(holder, { onNone: () => "another process", onSome: (l) => `pid ${l.pid} on ${l.host}` })
+            return yield* new WatcherBusy({ message: `Box "${box}" already has a watcher (${h}); use "tail --keep" for a read-only view` })
           }
           yield* fs.remove(file).pipe(Effect.ignore)
-          won = yield* tryCreate
-          if (!won) return yield* new WatcherBusy({ message: `Box "${box}": another watcher took the lock first` })
-        }
+          if (!(yield* tryCreate)) return yield* new WatcherBusy({ message: `Box "${box}": another watcher took the lock first` })
+        })
+        if (!(yield* tryCreate)) yield* takeOver
         // Two watchers taking over the same stale lock at once: the loser sees a different nonce and gives up.
-        const owned = Effect.map(readLock(file), (l) => Option.isSome(l) && l.value.nonce === nonce)
+        const owned = Effect.map(readLock(file), Option.exists((l) => l.nonce === nonce))
         yield* Effect.sleep(30)
         if (!(yield* owned)) return yield* new WatcherBusy({ message: `Box "${box}": another watcher took the lock first` })
         const beat = Effect.gen(function*() {
           if (!(yield* owned)) return yield* new WatcherBusy({ message: `Box "${box}": lost the watcher lock` })
           yield* writeAtomic(file, body(yield* Clock.currentTimeMillis))
         })
-        yield* Effect.addFinalizer(() => Effect.gen(function*() {
-          if (yield* owned) yield* fs.remove(file).pipe(Effect.ignore)
-        }).pipe(Effect.ignore))
+        yield* Effect.addFinalizer(() =>
+          owned.pipe(Effect.flatMap((mine) => mine ? fs.remove(file).pipe(Effect.ignore) : Effect.void))
+        )
         yield* beat.pipe(Effect.repeat(Schedule.spaced(settings.heartbeatMs)), Effect.forkScoped)
       })
 
       const stopBlocks = Effect.fn("Presence.stopBlocks")(function*(box: string) {
         const text = yield* readText(yield* fileIn(box, ".stop-blocks"))
-        const n = Number(Option.getOrElse(text, () => "0"))
-        return Number.isFinite(n) ? n : 0
+        return Option.getOrElse(Option.flatMap(text, (t) => decodeCount(Str.trim(t))), () => 0)
       })
 
       const setStopBlocks = Effect.fn("Presence.setStopBlocks")(function*(box: string, n: number) {
@@ -312,7 +304,7 @@ export class Presence extends Context.Service<Presence, {
 }
 
 // ---------------------------------------------------------------------------
-/// The watcher
+// The watcher
 // ---------------------------------------------------------------------------
 
 export interface WakeEvent {
@@ -322,13 +314,13 @@ export interface WakeEvent {
   /** Left unread. */
   readonly more: number
   /** Head of a message too big for the cap, left unread. */
-  readonly truncated: { readonly id: string; readonly from: string; readonly head: string } | undefined
+  readonly truncated?: { readonly id: string; readonly from: string; readonly head: string } | undefined
   readonly urgent: boolean
 }
 
 const monotonicMs = Effect.map(Clock.monotonicTimeNanos, (n) => Number(n / 1_000_000n))
 
-type PairWakes = Ref.Ref<Map<string, Array<number>>>
+type PairWakes = Ref.Ref<ReadonlyMap<string, ReadonlyArray<number>>>
 
 /**
  * One box's wake logic. Tracks when this process first saw each message and the box's last wake; the pair-wake
@@ -338,20 +330,17 @@ const makeStepper = Effect.fnUntraced(function*(box: string, pairs: PairWakes) {
   const mailbox = yield* Mailbox
   const presence = yield* Presence
   const settings = yield* WakeConfig
-  const observed = yield* Ref.make(new Map<string, number>())
+  const observed = yield* Ref.make<ReadonlyMap<string, number>>(new Map())
   const lastWake = yield* Ref.make<number | undefined>(undefined)
 
-  return Effect.gen(function*() {
+  const step = Effect.gen(function*() {
     const now = yield* monotonicMs
     const unread = yield* mailbox.peek(box)
-    const seen = yield* Ref.updateAndGet(observed, (prev) => {
-      const next = new Map<string, number>()
-      for (const m of unread) next.set(m.id, prev.get(m.id) ?? now)
-      return next
-    })
-    const byId = new Map(unread.map((m) => [m.id, m]))
-    const pending: Array<PendingMail> = unread.map((m) => ({
-      id: m.id, from: m.from, urgent: isUrgent(m), ack: isAck(m), chars: m.text.length, observedAt: seen.get(m.id)!
+    const seen = yield* Ref.updateAndGet(observed, (prev) =>
+      new Map(Arr.map(unread, (m) => [m.id, prev.get(m.id) ?? now] as const)))
+    const messagesById = new Map(Arr.map(unread, (m) => [m.id, m] as const))
+    const pending = Arr.map(unread, (m): PendingMail => ({
+      id: m.id, from: m.from, urgent: isUrgent(m), ack: isAck(m), chars: m.text.length, observedAt: seen.get(m.id) ?? now
     }))
     const decision = plan({
       now, box, pending, lastWakeAt: yield* Ref.get(lastWake), pairWakes: yield* Ref.get(pairs),
@@ -360,23 +349,24 @@ const makeStepper = Effect.fnUntraced(function*(box: string, pairs: PairWakes) {
     if (decision._tag === "Hold") return Option.none<WakeEvent>()
     // Rule 6: claim files each message once; anything another reader took meanwhile simply isn't shown.
     const messages = yield* mailbox.claim(box, decision.ids)
-    const big = decision.truncated === undefined ? undefined : byId.get(decision.truncated)
-    if (messages.length === 0 && big === undefined) return Option.none<WakeEvent>()
-    const woken = new Set([...messages, ...(big ? [big] : [])].map((m) => pairKey(box, m.from)))
+    const big = Option.flatMap(Option.fromNullishOr(decision.truncated), (id) => Option.fromNullishOr(messagesById.get(id)))
+    if (!Arr.isReadonlyArrayNonEmpty(messages) && Option.isNone(big)) return Option.none<WakeEvent>()
+    const woken = Arr.dedupe(Arr.map([...messages, ...Option.toArray(big)], (m) => pairKey(box, m.from)))
     yield* Ref.set(lastWake, now)
-    yield* Ref.update(pairs, (prev) => {
-      const next = new Map(prev)
-      for (const p of woken) next.set(p, [...(next.get(p) ?? []).filter((t) => now - t < settings.pairWindowMs), now])
-      return next
-    })
+    yield* Ref.update(pairs, (prev) =>
+      new Map([
+        ...prev,
+        ...Arr.map(woken, (p) => [p, [...Arr.filter(prev.get(p) ?? [], (t) => now - t < settings.pairWindowMs), now]] as const)
+      ]))
     return Option.some<WakeEvent>({
       box,
       messages,
       more: decision.more,
-      truncated: big === undefined ? undefined : { id: big.id, from: big.from, head: big.text.slice(0, settings.maxChars) },
+      truncated: Option.getOrUndefined(Option.map(big, (b) => ({ id: b.id, from: b.from, head: b.text.slice(0, settings.maxChars) }))),
       urgent: decision.urgent
     })
   })
+  return { step }
 })
 
 /** Ticks on every file event under `dir` and on every poll interval (Windows can miss file events). */
@@ -397,13 +387,18 @@ export const watch = (box: string): Stream.Stream<WakeEvent, MailError | Watcher
     const fs = yield* FileSystem.FileSystem
     const dir = yield* mailbox.boxPath(box)
     yield* presence.lock(box)
-    const step = yield* makeStepper(box, yield* Ref.make(new Map<string, Array<number>>()))
+    const { step } = yield* makeStepper(box, yield* Ref.make<ReadonlyMap<string, ReadonlyArray<number>>>(new Map()))
     return Stream.concat(Stream.make(undefined), ticks(fs, dir, mailbox.config.pollInterval)).pipe(
       Stream.mapEffect(() => step, { concurrency: 1 }),
       Stream.filter(Option.isSome),
       Stream.map((o) => o.value)
     )
   }))
+
+interface Sub {
+  readonly step: Effect.Effect<Option.Option<WakeEvent>, MailError>
+  readonly queue: Queue.Queue<WakeEvent, MailError | Cause.Done>
+}
 
 /**
  * The shared wake engine behind `agent-mail serve`: one filesystem watch over the whole root, every wake rule applied
@@ -414,7 +409,7 @@ export class WakeHub extends Context.Service<WakeHub, {
    * Registers a box for the scope and returns its wakes. Fails with WatcherBusy if the box already has a watcher
    * (on this server, or a direct watcher in another process).
    */
-  readonly subscribe: (box: string) => Effect.Effect<Stream.Stream<WakeEvent, MailError>, MailError | WatcherBusy, import("effect").Scope.Scope>
+  readonly subscribe: (box: string) => Effect.Effect<Stream.Stream<WakeEvent, MailError>, MailError | WatcherBusy, Scope.Scope>
   readonly stats: Effect.Effect<{ readonly subscribers: ReadonlyArray<string>; readonly fsWatches: number; readonly passes: number; readonly lastError?: string }>
 }>()("agent-mail/WakeHub") {
   static readonly layer = Layer.effect(
@@ -433,62 +428,68 @@ export class WakeHub extends Context.Service<WakeHub, {
       const root = mailbox.config.root
       yield* fs.makeDirectory(root, { recursive: true }).pipe(Effect.mapError((e) => new MailError({ message: e.message })))
 
-      const pairs: PairWakes = yield* Ref.make(new Map<string, Array<number>>())
-      interface Sub {
-        readonly step: Effect.Effect<Option.Option<WakeEvent>, MailError>
-        readonly queue: Queue.Queue<WakeEvent, MailError | Cause.Done>
-      }
-      const subs = new Map<string, Sub | "starting">()
-      let fsWatches = 0
-      let passes = 0
-      let lastError: string | undefined
+      const pairs: PairWakes = yield* Ref.make<ReadonlyMap<string, ReadonlyArray<number>>>(new Map())
+      const subs = yield* Ref.make<ReadonlyMap<string, Option.Option<Sub>>>(new Map())
+      const fsWatches = yield* Ref.make(0)
+      const passes = yield* Ref.make(0)
+      const lastError = yield* Ref.make(Option.none<string>())
 
-      const pass = Effect.suspend(() => Effect.forEach([...subs.entries()], ([box, sub]) =>
-        sub === "starting"
-          ? Effect.void
-          : sub.step.pipe(
-            Effect.flatMap((o) => Option.isSome(o) ? Queue.offer(sub.queue, o.value) : Effect.void),
-            Effect.catchCause((cause) => Effect.sync(() => { lastError = `box ${box}: ${String(cause)}` }))
-          ), { discard: true })).pipe(Effect.tap(() => Effect.sync(() => { passes++ })))
+      const runBox = (box: string, sub: Sub) =>
+        sub.step.pipe(
+          Effect.flatMap(Option.match({ onNone: () => Effect.void, onSome: (event) => Effect.asVoid(Queue.offer(sub.queue, event)) })),
+          Effect.catchCause((cause) => Ref.set(lastError, Option.some(`box ${box}: ${String(cause)}`)))
+        )
 
-      yield* Effect.sync(() => { fsWatches++ })
+      const pass = Ref.get(subs).pipe(
+        Effect.flatMap((current) =>
+          Effect.forEach(current, ([box, sub]) => Option.match(sub, { onNone: () => Effect.void, onSome: (s) => runBox(box, s) }), { discard: true })
+        ),
+        Effect.andThen(Ref.update(passes, (n) => n + 1))
+      )
+
+      yield* Ref.update(fsWatches, (n) => n + 1)
       yield* ticks(fs, root, mailbox.config.pollInterval, true).pipe(
         Stream.runForEach(() => pass),
         Effect.forkScoped
       )
 
-      const subscribe = (box: string) =>
-        Effect.gen(function*() {
-          if (subs.has(box)) {
-            return yield* new WatcherBusy({ message: `Box "${box}" already has a watcher (on this server)` })
-          }
-          subs.set(box, "starting")
-          yield* Effect.addFinalizer(() => Effect.sync(() => subs.delete(box)))
-          // The same lock file as a direct watcher, so the server and a fallback watcher never both run for a box.
-          yield* presence.lock(box)
-          const queue = yield* Queue.unbounded<WakeEvent, MailError | Cause.Done>()
-          const step = yield* withEngine(makeStepper(box, pairs))
-          subs.set(box, { step: withEngine(step), queue })
-          return Stream.fromQueue(queue)
-        })
+      const setSub = (box: string, sub: Option.Option<Sub>) => Ref.update(subs, (m) => new Map([...m, [box, sub]]))
+      const removeSub = (box: string) => Ref.update(subs, (m) => new Map(Arr.filter([...m], ([b]) => b !== box)))
 
-      return WakeHub.of({
-        subscribe,
-        stats: Effect.sync(() => ({ subscribers: [...subs.keys()], fsWatches, passes, ...(lastError ? { lastError } : {}) }))
+      const subscribe = Effect.fnUntraced(function*(box: string) {
+        const taken = yield* Ref.modify(subs, (m) => m.has(box) ? [true, m] as const : [false, new Map([...m, [box, Option.none<Sub>()]])] as const)
+        if (taken) return yield* new WatcherBusy({ message: `Box "${box}" already has a watcher (on this server)` })
+        yield* Effect.addFinalizer(() => removeSub(box))
+        // The same lock file as a direct watcher, so the server and a fallback watcher never both run for a box.
+        yield* presence.lock(box)
+        const queue = yield* Queue.unbounded<WakeEvent, MailError | Cause.Done>()
+        const { step } = yield* withEngine(makeStepper(box, pairs))
+        yield* setSub(box, Option.some({ step, queue }))
+        return Stream.fromQueue(queue)
       })
+
+      const stats = Effect.gen(function*() {
+        const error = yield* Ref.get(lastError)
+        return {
+          subscribers: Arr.fromIterable((yield* Ref.get(subs)).keys()),
+          fsWatches: yield* Ref.get(fsWatches),
+          passes: yield* Ref.get(passes),
+          ...Option.match(error, { onNone: () => ({}), onSome: (lastError) => ({ lastError }) })
+        }
+      })
+
+      return WakeHub.of({ subscribe, stats })
     })
   )
 }
 
-/** Text form of a wake, for a Monitor or a terminal. */
-export const formatWake = (event: WakeEvent, render: (m: Message) => string): string => {
-  const parts = [
+/** Text form of a wake, for a Monitor or a terminal: a header line, then each message in the given view. */
+export const formatWake = (event: WakeEvent, view: (m: Message) => string): string =>
+  Arr.join([
     `=== agent-mail wake: ${event.box}, ${event.messages.length} message(s)${event.urgent ? " (urgent)" : ""}`,
-    ...event.messages.map((m) => `--- ${m.from}: ${subjectOf(m)}${m.priority === "urgent" ? " [urgent]" : ""}\n${render(m)}`)
-  ]
-  if (event.truncated) {
-    parts.push(`--- ${event.truncated.id} (from ${event.truncated.from}, too long: first ${event.truncated.head.length} chars, still unread)\n${event.truncated.head}`)
-  }
-  if (event.more > 0) parts.push(`${event.more} more, read your box`)
-  return parts.join("\n")
-}
+    ...Arr.map(event.messages, view),
+    ...(event.truncated
+      ? [`--- ${event.truncated.id} (from ${event.truncated.from}, too long: first ${event.truncated.head.length} chars, still unread)\n${event.truncated.head}`]
+      : []),
+    ...(event.more > 0 ? [`${event.more} more, read your box`] : [])
+  ], "\n")

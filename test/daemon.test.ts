@@ -4,6 +4,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { afterAll, describe, expect, it } from "vitest"
+import { NodeCrypto, NodePath } from "@effect/platform-node"
+import { Effect, Layer } from "effect"
+import { Host } from "../src/Host.ts"
 import { serverAddress } from "../src/Server.ts"
 
 const bin = fileURLToPath(new URL("../src/bin.ts", import.meta.url))
@@ -158,14 +161,15 @@ describe("shared wake server (agent-mail serve)", () => {
     expect(existsSync(join(root, ".server"))).toBe(false)
   }, 30000)
 
-  it("one address per root: a named pipe on Windows, the same for any spelling of the path", () => {
-    const a = serverAddress("C:/Mail/Root")
-    if (process.platform === "win32") {
-      expect(a).toMatch(/^\\\\\.\\pipe\\agent-mail-[0-9a-f]{16}$/)
-      expect(serverAddress("c:\\mail\\root")).toBe(a)
-    } else {
-      expect(a).toMatch(/agent-mail-[0-9a-f]{16}\.sock$/)
-    }
-    expect(serverAddress("C:/Other")).not.toBe(a)
+  it("one address per root: a named pipe on Windows, the same for any spelling of the path", async () => {
+    const address = (root: string, platform: string) =>
+      Effect.runPromise(serverAddress(root).pipe(
+        Effect.provide(Layer.mergeAll(Host.layerTest({ platform, tmpdir: "/tmp" }), NodePath.layer, NodeCrypto.layerDigest))
+      ))
+    const a = await address("C:/Mail/Root", "win32")
+    expect(a).toMatch(/^\\\\\.\\pipe\\agent-mail-[0-9a-f]{16}$/)
+    if (process.platform === "win32") expect(await address("c:\\mail\\root", "win32")).toBe(a)
+    expect(await address("C:/Other", "win32")).not.toBe(a)
+    expect(await address("/srv/mail", "linux")).toMatch(/agent-mail-[0-9a-f]{16}\.sock$/)
   })
 })

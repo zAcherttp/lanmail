@@ -1,14 +1,15 @@
-import { readFileSync } from "node:fs"
-import { Clock, Console, Effect, Layer, Option, Stream } from "effect"
+import { Array as Arr, Clock, Config, Console, Duration, Effect, Layer, Option, type Path, Schema, Stdio, Stream, String as Str } from "effect"
+import type { Digest } from "effect/crypto"
 import { Argument, Command, Flag } from "effect/cli"
-import { formatMessages } from "./format.ts"
+import { formatMessage, formatMessages } from "./format.ts"
+import { Host } from "./Host.ts"
 import { MailConfig, MailError, Mailbox, type SendOptions } from "./Mailbox.ts"
 import { McpLayer } from "./Mcp.ts"
-import { type Message, recipients, render, subjectOf } from "./Message.ts"
-import { cliHarness, originFor, recordSession } from "./Origin.ts"
+import { type Message, recipients, subjectOf } from "./Message.ts"
+import { HookInput, Origin } from "./Origin.ts"
 import { awaitServer, serve, serverStatus, startServer, watchRemote } from "./Server.ts"
 import { VERSION } from "./version.ts"
-import { Presence, type WakeEvent, WakeConfig, WakeHub, formatWake, watch as watchBox } from "./Wake.ts"
+import { Presence, type WakeEvent, WakeConfig, WakeHub, type WatcherBusy, formatWake, watch as watchBox } from "./Wake.ts"
 
 const rootFlag = Flag.String("root").pipe(
   Flag.withDescription("Mail root folder (default: AGENT_MAIL_ROOT, else .agent-mail.json, else ~/.agent-mail)"),
@@ -20,17 +21,18 @@ const boxFlag = Flag.String("box").pipe(
   Flag.optional
 )
 const jsonFlag = Flag.Boolean("json").pipe(Flag.withDescription("Print JSON instead of text"), Flag.withDefault(false))
+const fullFlag = Flag.Boolean("full").pipe(Flag.withDescription("Show every header, not just the summary line"), Flag.withDefault(false))
 
 const agentMail = Command.make("agent-mail").pipe(
   Command.withSharedFlags({ root: rootFlag, box: boxFlag }),
   Command.withDescription("Agent-agnostic file mailbox: CLI and MCP server")
 )
 
-/** Mailbox, WakeConfig and Presence, built from the shared flags and the environment. */
+/** Mailbox, WakeConfig, Presence and Origin, built from the shared flags and the environment. */
 export const servicesLayer = (overrides: { readonly root: Option.Option<string>; readonly box: Option.Option<string> }) => {
   const mailbox = Mailbox.layer.pipe(Layer.provide(MailConfig.fromEnv(overrides)))
   const presence = Presence.layer.pipe(Layer.provide([mailbox, WakeConfig.fromEnv]))
-  return Layer.mergeAll(mailbox, WakeConfig.fromEnv, presence)
+  return Layer.mergeAll(mailbox, WakeConfig.fromEnv, presence, Origin.layer)
 }
 
 const withServices = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -39,16 +41,14 @@ const withServices = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     return yield* Effect.provide(effect, servicesLayer(flags))
   })
 
-const printMessages = (json: boolean, empty?: string) => (messages: ReadonlyArray<Message>) =>
-  Console.log(json ? JSON.stringify(messages, null, 2) : formatMessages(messages, empty))
+const MessagesJson = Schema.fromJsonString(Schema.Array(Schema.Unknown))
+const encodeJson = (value: unknown) => Schema.encodeSync(MessagesJson)([value]).slice(1, -1)
 
-const boxList = (value: string) => value.split(",").map((s) => s.trim()).filter((s) => s.length > 0)
-const optionalList = (o: Option.Option<string>) => Option.isSome(o) ? boxList(o.value) : undefined
+const printMessages = (json: boolean, full: boolean, empty = "") => (messages: ReadonlyArray<Message>) =>
+  Console.log(json ? encodeJson(messages) : formatMessages(messages, empty, full))
 
-const cliVia = () => {
-  const harness = cliHarness()
-  return `${harness ? `${harness} ` : ""}via agent-mail-cli/${VERSION}`.trim()
-}
+const boxList = (value: string) => Arr.filter(Arr.map(Str.split(value, ","), Str.trim), Str.isNonEmpty)
+const optionalList = (o: Option.Option<string>) => Option.getOrUndefined(Option.map(o, boxList))
 
 const textArg = Argument.String("text").pipe(
   Argument.withDescription("Message text; several words are joined with spaces; '-' reads stdin"),
@@ -67,7 +67,7 @@ const messageFlags = {
   replyTo: Flag.String("reply-to").pipe(Flag.withDescription("Box replies should go to, if not yours"), Flag.optional)
 }
 
-type MessageFlags = {
+interface MessageFlags {
   readonly subject: Option.Option<string>
   readonly thread: Option.Option<string>
   readonly urgent: boolean
@@ -78,16 +78,23 @@ type MessageFlags = {
   readonly replyTo: Option.Option<string>
 }
 
+/** All of stdin as text (for `send ... -`). */
+const readStdin = Effect.gen(function*() {
+  const stdio = yield* Stdio.Stdio
+  return yield* stdio.stdin.pipe(Stream.decodeText(), Stream.mkString)
+}).pipe(Effect.mapError((e) => new MailError({ message: `Cannot read stdin: ${String(e)}` })))
+
 const readText = (text: ReadonlyArray<string>) =>
-  text.length === 1 && text[0] === "-"
-    ? Effect.try({ try: () => readFileSync(0, "utf8").replace(/\r?\n$/, ""), catch: (e) => new MailError({ message: `Cannot read stdin: ${String(e)}` }) })
-    : Effect.succeed(text.join(" "))
+  text.length === 1 && text[0] === "-" ? Effect.map(readStdin, Str.replace(/\r?\n$/, "")) : Effect.succeed(Arr.join(text, " "))
 
 /** Sends, prints the receipt line, and warns on stderr about recipients nobody watches. */
 const sendAndReport = (base: Pick<SendOptions, "from" | "to" | "cc" | "in_reply_to" | "references">, flags: MessageFlags, text: ReadonlyArray<string>, defaults: { readonly subject?: string; readonly thread?: string } = {}) =>
   Effect.gen(function*() {
     const mailbox = yield* Mailbox
     const presence = yield* Presence
+    const origin = yield* Origin
+    const harness = yield* origin.cliHarness
+    const via = `${Option.match(harness, { onNone: () => "", onSome: (h) => `${h} ` })}via agent-mail-cli/${VERSION}`
     const message = yield* mailbox.send({
       ...base,
       text: yield* readText(text),
@@ -99,13 +106,13 @@ const sendAndReport = (base: Pick<SendOptions, "from" | "to" | "cc" | "in_reply_
       receipt: flags.receipt ? "read" : undefined,
       expires: Option.getOrUndefined(flags.expires),
       attach: optionalList(flags.attach),
-      origin: originFor({ via: cliVia(), boxDir: yield* mailbox.boxPath(base.from) })
+      origin: yield* origin.trace({ via, boxDir: yield* mailbox.boxPath(base.from) })
     })
-    yield* Console.log(`mail: sent to ${recipients(message).join(", ")} (${message.id})`)
-    for (const box of recipients(message)) {
-      const warning = yield* presence.unwatchedWarning(box)
-      if (Option.isSome(warning)) yield* Console.error(`warning: ${warning.value}`)
-    }
+    yield* Console.log(`mail: sent to ${Arr.join(recipients(message), ", ")} (${message.id})`)
+    yield* Effect.forEach(recipients(message), (box) =>
+      presence.unwatchedWarning(box).pipe(
+        Effect.flatMap(Option.match({ onNone: () => Effect.void, onSome: (w) => Console.error(`warning: ${w}`) }))
+      ), { discard: true })
   })
 
 const send = Command.make("send", {
@@ -127,6 +134,16 @@ const send = Command.make("send", {
   ])
 )
 
+/** A message in your own box, or a MailError. */
+const findOwn = (id: string) =>
+  Effect.gen(function*() {
+    const mailbox = yield* Mailbox
+    const me = yield* mailbox.self
+    const found = yield* mailbox.find(me, id)
+    if (Option.isNone(found)) return yield* new MailError({ message: `No message ${id} in box ${me}` })
+    return { me, message: found.value }
+  })
+
 const reply = Command.make("reply", {
   id: Argument.String("id").pipe(Argument.withDescription("The id of the message you reply to")),
   text: textArg,
@@ -134,13 +151,9 @@ const reply = Command.make("reply", {
   ...messageFlags
 }, (args) =>
   withServices(Effect.gen(function*() {
-    const mailbox = yield* Mailbox
-    const me = yield* mailbox.self
-    const found = yield* mailbox.find(me, args.id)
-    if (Option.isNone(found)) return yield* new MailError({ message: `No message ${args.id} in box ${me}` })
-    const m = found.value
+    const { me, message: m } = yield* findOwn(args.id)
     const to = [m.reply_to ?? m.from]
-    const cc = args.all ? recipients(m).filter((b) => b !== me && !to.includes(b)) : undefined
+    const cc = args.all ? Arr.filter(recipients(m), (b) => b !== me && !Arr.contains(to, b)) : undefined
     yield* sendAndReport(
       { from: me, to, cc, in_reply_to: m.id, references: [...(m.references ?? []), m.id] },
       args,
@@ -158,98 +171,120 @@ const forward = Command.make("forward", {
     const me = yield* mailbox.self
     const boxes = boxList(to)
     const relayed = yield* mailbox.forward({ box: me, id, to: boxes, by: me })
-    yield* Console.log(`mail: forwarded ${relayed.id} to ${boxes.join(", ")}`)
+    yield* Console.log(`mail: forwarded ${relayed.id} to ${Arr.join(boxes, ", ")}`)
   }))).pipe(Command.withDescription("Relay a message to other boxes, adding a 'received' line"))
 
-const read = Command.make("read", { json: jsonFlag }, ({ json }) =>
+const show = Command.make("show", {
+  id: Argument.String("id").pipe(Argument.withDescription("The id of a message in your box (unread, read or expired)")),
+  json: jsonFlag
+}, ({ id, json }) =>
+  withServices(Effect.gen(function*() {
+    const { message } = yield* findOwn(id)
+    yield* Console.log(json ? encodeJson(message) : formatMessage(message, true))
+  }))).pipe(Command.withDescription("Show one message with every header"))
+
+const read = Command.make("read", { json: jsonFlag, full: fullFlag }, ({ json, full }) =>
   withServices(Effect.gen(function*() {
     const mailbox = yield* Mailbox
-    yield* mailbox.read(yield* mailbox.self).pipe(Effect.flatMap(printMessages(json, "")))
+    yield* mailbox.read(yield* mailbox.self).pipe(Effect.flatMap(printMessages(json, full)))
   }))).pipe(Command.withDescription("Print new mail and file it under read/"))
 
-const peek = Command.make("peek", { json: jsonFlag }, ({ json }) =>
+const peek = Command.make("peek", { json: jsonFlag, full: fullFlag }, ({ json, full }) =>
   withServices(Effect.gen(function*() {
     const mailbox = yield* Mailbox
-    yield* mailbox.peek(yield* mailbox.self).pipe(Effect.flatMap(printMessages(json, "")))
+    yield* mailbox.peek(yield* mailbox.self).pipe(Effect.flatMap(printMessages(json, full)))
   }))).pipe(Command.withDescription("Print new mail without filing it"))
 
 const ls = Command.make("ls", {}, () =>
   withServices(Effect.gen(function*() {
     const mailbox = yield* Mailbox
     const messages = yield* mailbox.peek(yield* mailbox.self)
-    yield* Console.log(messages.map((m) => `${m.id}\t${m.from}\t${m.priority === "urgent" ? "[urgent] " : ""}${subjectOf(m)}`).join("\n"))
+    yield* Console.log(Arr.join(Arr.map(messages, (m) =>
+      `${m.id}\t${m.from}\t${m.priority === "urgent" ? "[urgent] " : ""}${subjectOf(m)}`), "\n"))
   }))).pipe(Command.withDescription("One line per unread message: id, sender, subject"))
 
 const history = Command.make("history", {
   last: Flag.Int("last").pipe(Flag.withAlias("n"), Flag.withDescription("How many filed messages (default 10)"), Flag.withDefault(10)),
-  json: jsonFlag
-}, ({ last, json }) =>
+  json: jsonFlag,
+  full: fullFlag
+}, ({ last, json, full }) =>
   withServices(Effect.gen(function*() {
     const mailbox = yield* Mailbox
-    yield* mailbox.history(yield* mailbox.self, last).pipe(Effect.flatMap(printMessages(json, "")))
+    yield* mailbox.history(yield* mailbox.self, last).pipe(Effect.flatMap(printMessages(json, full)))
   }))).pipe(Command.withDescription("Print the last N filed (already read) messages, e.g. after a lost wake"))
 
-const age = (ms: number) => ms < 60_000 ? `${Math.round(ms / 1000)}s` : ms < 3_600_000 ? `${Math.round(ms / 60_000)}m` : `${Math.round(ms / 3_600_000)}h`
+const age = (ms: number) =>
+  ms < 60_000 ? `${Math.round(ms / 1000)}s` : ms < 3_600_000 ? `${Math.round(ms / 60_000)}m` : `${Math.round(ms / 3_600_000)}h`
 
 const boxes = Command.make("boxes", { json: jsonFlag }, ({ json }) =>
   withServices(Effect.gen(function*() {
     const list = yield* (yield* Mailbox).listBoxes
     const now = yield* Clock.currentTimeMillis
-    yield* Console.log(json ? JSON.stringify(list, null, 2) : list.map((b) =>
-      [
+    yield* Console.log(json ? encodeJson(list) : Arr.join(Arr.map(list, (b) =>
+      Arr.join([
         b.box,
         String(b.unread),
         ...(b.oldestUnreadAt === undefined ? [] : [`oldest ${age(now - b.oldestUnreadAt)}`]),
         ...(b.expired === undefined ? [] : [`${b.expired} expired`])
-      ].join("\t")
-    ).join("\n"))
+      ], "\t")
+    ), "\n"))
   }))).pipe(Command.withDescription("List boxes with unread counts, the oldest unread's age and expired counts"), Command.withAlias("list-boxes"))
 
 const wait = Command.make("wait", {
   timeout: Flag.Int("timeout").pipe(Flag.withDescription("Seconds to wait (default 60)"), Flag.withDefault(60)),
-  json: jsonFlag
-}, ({ timeout, json }) =>
+  json: jsonFlag,
+  full: fullFlag
+}, ({ timeout, json, full }) =>
   withServices(Effect.gen(function*() {
     const mailbox = yield* Mailbox
-    const messages = yield* mailbox.wait(yield* mailbox.self, Math.max(timeout, 0) * 1000)
-    yield* printMessages(json, "")(messages)
-    if (messages.length === 0) yield* Effect.sync(() => { process.exitCode = 2 })
+    const messages = yield* mailbox.wait(yield* mailbox.self, Duration.seconds(Math.max(timeout, 0)))
+    yield* printMessages(json, full)(messages)
+    if (!Arr.isReadonlyArrayNonEmpty(messages)) yield* (yield* Host).setExitCode(2)
   }))).pipe(Command.withDescription("Block until mail arrives, print it and file it; exit 2 on timeout"))
 
 const tail = Command.make("tail", {
   keep: Flag.Boolean("keep").pipe(Flag.withDescription("Leave mail unread (print each message once)"), Flag.withDefault(false)),
-  json: Flag.Boolean("json").pipe(Flag.withDescription("One JSON object per line"), Flag.withDefault(false))
-}, ({ keep, json }) =>
+  json: Flag.Boolean("json").pipe(Flag.withDescription("One JSON object per line"), Flag.withDefault(false)),
+  full: fullFlag
+}, ({ keep, json, full }) =>
   withServices(Effect.gen(function*() {
     const mailbox = yield* Mailbox
     yield* mailbox.tail(yield* mailbox.self, { keep }).pipe(
-      Stream.runForEach((m) => Console.log(json ? JSON.stringify(m) : `=== ${m.id}\n${render(m)}`))
+      Stream.runForEach((m) => Console.log(json ? encodeJson(m) : formatMessage(m, full)))
     )
   }))).pipe(Command.withDescription("Stream every new message as it arrives, no wake rules; files it unless --keep"))
 
 const watch = Command.make("watch", {
   json: Flag.Boolean("json").pipe(Flag.withDescription("One JSON object per wake, on one line"), Flag.withDefault(false)),
+  full: fullFlag,
   direct: Flag.Boolean("direct").pipe(Flag.withDescription("Watch this box in this process, without the shared server"), Flag.withDefault(false))
-}, ({ json, direct }) =>
+}, ({ json, full, direct }) =>
   withServices(Effect.gen(function*() {
     const mailbox = yield* Mailbox
     const box = yield* mailbox.self
     const root = mailbox.config.root
-    const print = (event: WakeEvent) => console.log(json ? JSON.stringify(event) : formatWake(event, render))
-    const directWatch = watchBox(box).pipe(Stream.runForEach((event) => Effect.sync(() => print(event))))
+    const print = (event: WakeEvent) => Console.log(json ? encodeJson(event) : formatWake(event, (m) => formatMessage(m, full)))
+    const directWatch = watchBox(box).pipe(Stream.runForEach(print))
     // No named root: the project hasn't opted in, so nothing runs in the background.
     if (direct || mailbox.config.rootSource === "default") return yield* directWatch
-    let failures = 0
-    while (failures <= 3) {
-      const outcome = yield* watchRemote(root, box, print)
-      if (outcome === "unavailable") {
-        yield* startServer(root)
-        if (!(yield* awaitServer(root, Number(process.env.AGENT_MAIL_SERVER_START_MS ?? "5000")))) failures++
-        continue
-      }
-      failures++
-      yield* Console.error(`agent-mail: the server for ${root} went away; restarting it`)
-    }
+    const startMs = yield* Config.withDefault(Config.Int("AGENT_MAIL_SERVER_START_MS"), 5000).pipe(Effect.orElseSucceed(() => 5000))
+    /** Subscribe; start the server when there is none; restart it when it dies; give up after 4 failures. */
+    const viaServer = (failures: number): Effect.Effect<void, MailError | WatcherBusy, Host | Path.Path | Digest.Digest> =>
+      failures > 3
+        ? Effect.void
+        : watchRemote(root, box, print).pipe(
+          Effect.flatMap((outcome) =>
+            outcome === "unavailable"
+              ? startServer(root).pipe(
+                Effect.andThen(awaitServer(root, Duration.millis(startMs))),
+                Effect.flatMap((up) => viaServer(up ? failures : failures + 1))
+              )
+              : Console.error(`agent-mail: the server for ${root} went away; restarting it`).pipe(
+                Effect.andThen(viaServer(failures + 1))
+              )
+          )
+        )
+    yield* viaServer(0)
     yield* Console.error(`agent-mail: no server for ${root}; watching ${box} directly`)
     yield* directWatch
   }))).pipe(Command.withDescription(
@@ -263,8 +298,8 @@ const serveCommand = Command.make("serve", {
   )
 }, ({ idle }) =>
   withServices(Effect.gen(function*() {
-    const envIdle = Number(process.env.AGENT_MAIL_SERVER_IDLE_MS ?? "300000")
-    const idleMs = Option.isSome(idle) ? idle.value * 1000 : Number.isFinite(envIdle) ? envIdle : 300_000
+    const envIdle = yield* Config.withDefault(Config.Int("AGENT_MAIL_SERVER_IDLE_MS"), 300_000).pipe(Effect.orElseSucceed(() => 300_000))
+    const idleMs = Option.match(idle, { onNone: () => envIdle, onSome: (s) => s * 1000 })
     const outcome = yield* Effect.scoped(serve({ idleMs })).pipe(Effect.provide(WakeHub.layer))
     if (outcome === "already-running") yield* Console.error("agent-mail: a server already runs for this root")
   }))).pipe(Command.withDescription("Run the shared wake server for the root (watch starts it on its own)"))
@@ -272,7 +307,7 @@ const serveCommand = Command.make("serve", {
 const serverStatusCommand = Command.make("status", {}, () =>
   withServices(Effect.gen(function*() {
     const status = yield* serverStatus((yield* Mailbox).config.root)
-    yield* Console.log(status === undefined ? "no server running" : JSON.stringify(status, null, 2))
+    yield* Console.log(Option.match(status, { onNone: () => "no server running", onSome: encodeJson }))
   }))).pipe(Command.withDescription("Show the wake server for the root, if one runs"))
 
 const serverCommand = Command.make("server").pipe(
@@ -283,19 +318,18 @@ const serverCommand = Command.make("server").pipe(
 const mcp = Command.make("mcp", {}, () =>
   Effect.gen(function*() {
     const flags = yield* agentMail
-    yield* Layer.launch(McpLayer(VERSION).pipe(Layer.provide(servicesLayer(flags))))
+    return yield* Layer.launch(McpLayer(VERSION).pipe(Layer.provide(servicesLayer(flags))))
   })).pipe(Command.withDescription("Run the MCP server on stdio"))
 
+const HookJson = Schema.fromJsonString(HookInput)
+const decodeHook = Schema.decodeUnknownOption(HookJson)
+
 /** The JSON Claude Code passes a hook on stdin, if any. Never blocks when run by hand from a terminal. */
-const hookInput = Effect.sync((): Record<string, unknown> => {
-  if (process.stdin.isTTY) return {}
-  try {
-    const text = readFileSync(0, "utf8").trim()
-    const parsed: unknown = text ? JSON.parse(text) : {}
-    return parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {}
-  } catch {
-    return {}
-  }
+const hookInput = Effect.gen(function*() {
+  const stdio = yield* Stdio.Stdio
+  if (yield* stdio.stdinIsTerminal) return {}
+  const text = yield* readStdin.pipe(Effect.orElseSucceed(() => ""))
+  return Option.getOrElse(decodeHook(Str.trim(text)), (): HookInput => ({}))
 })
 
 const hookPrompt = Command.make("prompt", {}, () =>
@@ -304,11 +338,13 @@ const hookPrompt = Command.make("prompt", {}, () =>
     const box = yield* mailbox.self
     const input = yield* hookInput
     yield* (yield* Presence).setState(box, "busy")
-    const dir = yield* mailbox.boxPath(box)
-    yield* Effect.sync(() => recordSession(dir, input))
+    yield* (yield* Origin).recordSession(yield* mailbox.boxPath(box), input)
   }))).pipe(Command.withDescription(
     "Claude Code UserPromptSubmit hook: mark the session busy (the watcher holds its wakes) and record its session for origin headers"
   ))
+
+const StopDecision = Schema.fromJsonString(Schema.Struct({ decision: Schema.Literal("block"), reason: Schema.String }))
+const encodeDecision = Schema.encodeSync(StopDecision)
 
 const hookStop = Command.make("stop", {}, () =>
   withServices(Effect.gen(function*() {
@@ -317,14 +353,13 @@ const hookStop = Command.make("stop", {}, () =>
     const settings = yield* WakeConfig
     const box = yield* mailbox.self
     const input = yield* hookInput
-    const continuing = input.stop_hook_active === true
-    const blocks = continuing ? yield* presence.stopBlocks(box) : 0
+    const blocks = input.stop_hook_active === true ? yield* presence.stopBlocks(box) : 0
     const block = (messages: ReadonlyArray<Message>) =>
       Effect.gen(function*() {
         yield* presence.setStopBlocks(box, blocks + 1)
         yield* presence.setState(box, "busy")
         const reason = `New agent-mail for ${box} (now filed as read). Handle it before you stop:\n\n${formatMessages(messages)}`
-        yield* Console.log(JSON.stringify({ decision: "block", reason }))
+        yield* Console.log(encodeDecision({ decision: "block", reason }))
       })
     if (blocks >= settings.stopBlocks) {
       // Mail keeps arriving: let the session stop and leave the rest to the watcher.
@@ -333,12 +368,12 @@ const hookStop = Command.make("stop", {}, () =>
       return
     }
     const messages = yield* mailbox.read(box)
-    if (messages.length > 0) return yield* block(messages)
+    if (Arr.isReadonlyArrayNonEmpty(messages)) return yield* block(messages)
     yield* presence.setStopBlocks(box, 0)
     yield* presence.setState(box, "idle")
     // Mail that landed while we were marking idle would otherwise wait for the next wake.
     const late = yield* mailbox.read(box)
-    if (late.length > 0) yield* block(late)
+    if (Arr.isReadonlyArrayNonEmpty(late)) yield* block(late)
   }))).pipe(Command.withDescription(
     "Claude Code Stop hook: hand over new mail by blocking the stop (at most AGENT_MAIL_STOP_BLOCKS times in a row), else mark the session idle"
   ))
@@ -349,6 +384,6 @@ const hook = Command.make("hook").pipe(
 )
 
 export const cli = agentMail.pipe(
-  Command.withSubcommands([send, reply, forward, read, peek, ls, history, boxes, wait, tail, watch, serveCommand, serverCommand, mcp, hook]),
+  Command.withSubcommands([send, reply, forward, show, read, peek, ls, history, boxes, wait, tail, watch, serveCommand, serverCommand, mcp, hook]),
   Command.run({ version: VERSION })
 )

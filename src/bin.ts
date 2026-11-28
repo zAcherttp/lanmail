@@ -1,10 +1,15 @@
 #!/usr/bin/env node
-import { NodeRuntime, NodeServices } from "@effect/platform-node"
-import { Effect, Logger } from "effect"
+// The entry point: the only place the Node platform layers are provided.
+import { NodeCrypto, NodeRuntime, NodeServices } from "@effect/platform-node"
+import { Effect, Layer, Logger } from "effect"
 import { cli } from "./Cli.ts"
+import * as NodeHost from "./platform/NodeHost.ts"
+
+const platform = Layer.mergeAll(NodeServices.layer, NodeHost.layer, NodeCrypto.layerDigest)
 
 cli.pipe(
-  Effect.provide(NodeServices.layer),
+  Effect.provide(platform),
+  // stdout carries MCP JSON-RPC and wake lines; logs go to stderr.
   Effect.provideService(Logger.LogToStderr, true),
   NodeRuntime.runMain
 )

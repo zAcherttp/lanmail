@@ -1,38 +1,45 @@
-import { createHash, randomBytes } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
-import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
-import { Array as Arr, Config, Context, DateTime, Duration, Effect, FileSystem, Layer, Option, Path, PlatformError, Ref, Schedule, Schema, Stream } from "effect"
+import { Array as Arr, Clock, Config, Context, DateTime, Duration, Effect, FileSystem, Layer, Option, Path, PlatformError, Random, Record, Ref, Schedule, Schema, Stream, String as Str } from "effect"
+import { Digest } from "effect/crypto"
+import { Host } from "./Host.ts"
 import { type Attachment, BoxName, Message, isExpired, parse, recipients, render, subjectOf } from "./Message.ts"
 
 export class MailError extends Schema.TaggedError<MailError>()("MailError", {
   message: Schema.String
 }) {}
 
+const ProjectFile = Schema.fromJsonString(Schema.Struct({
+  root: Schema.optional(Schema.String),
+  box: Schema.optional(Schema.String)
+}))
+const decodeProjectFile = Schema.decodeUnknownOption(ProjectFile)
+
+export interface ProjectSettings {
+  readonly root: Option.Option<string>
+  readonly box: Option.Option<string>
+}
+
 /**
  * A project opts in by naming its mail root in .agent-mail.json, found in the working folder or any parent:
  * {"root": "../lanes/mail", "box": "lane-a"}. A relative root is resolved against the file's folder.
  */
-export const findProjectFile = (start: string): { readonly root?: string; readonly box?: string } | undefined => {
-  let dir = resolve(start)
-  for (;;) {
-    const candidate = join(dir, ".agent-mail.json")
-    if (existsSync(candidate)) {
-      try {
-        const parsed = JSON.parse(readFileSync(candidate, "utf8")) as { root?: unknown; box?: unknown }
-        return {
-          ...(typeof parsed.root === "string" && parsed.root ? { root: resolve(dir, parsed.root) } : {}),
-          ...(typeof parsed.box === "string" && parsed.box ? { box: parsed.box } : {})
-        }
-      } catch {
-        return undefined
-      }
-    }
-    const parent = dirname(dir)
-    if (parent === dir) return undefined
-    dir = parent
-  }
-}
+export const findProjectFile = Effect.fnUntraced(function*(start: string) {
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+  const nonEmpty = (s: string | undefined) => Option.filter(Option.fromNullishOr(s), Str.isNonEmpty)
+  const look = (dir: string): Effect.Effect<Option.Option<ProjectSettings>> =>
+    fs.readFileString(path.join(dir, ".agent-mail.json")).pipe(
+      Effect.option,
+      Effect.flatMap(Option.match({
+        onSome: (text) =>
+          Effect.succeed(Option.map(decodeProjectFile(text), (p) => ({
+            root: Option.map(nonEmpty(p.root), (r) => path.resolve(dir, r)),
+            box: nonEmpty(p.box)
+          }))),
+        onNone: () => path.dirname(dir) === dir ? Effect.succeed(Option.none()) : look(path.dirname(dir))
+      }))
+    )
+  return yield* look(path.resolve(start))
+})
 
 /** Where the mail lives and, for a running agent, which box is its own. */
 export class MailConfig extends Context.Service<MailConfig, {
@@ -50,27 +57,27 @@ export class MailConfig extends Context.Service<MailConfig, {
     Layer.effect(
       MailConfig,
       Effect.gen(function*() {
-        const envRoot = yield* Config.option(Config.String("AGENT_MAIL_ROOT"))
-        const envBox = yield* Config.option(Config.String("AGENT_MAIL_BOX"))
-        const pollMs = yield* Config.withDefault(Config.Int("AGENT_MAIL_POLL_MS"), 500)
+        const host = yield* Host
         const path = yield* Path.Path
-        const nonEmpty = (o: Option.Option<string>) => Option.filter(o, (s) => s.length > 0)
-        const projectFile = findProjectFile(process.cwd())
-        const flagRoot = nonEmpty(overrides.root ?? Option.none())
-        const env = nonEmpty(envRoot)
-        const fileRoot = Option.fromNullishOr(projectFile?.root)
-        const [root, rootSource] = Option.isSome(flagRoot)
-          ? [flagRoot.value, "flag" as const]
-          : Option.isSome(env)
-          ? [env.value, "env" as const]
-          : Option.isSome(fileRoot)
-          ? [fileRoot.value, "file" as const]
-          : [path.join(homedir(), ".agent-mail"), "default" as const]
+        const nonEmpty = Option.filter(Str.isNonEmpty)
+        const envRoot = nonEmpty(yield* Config.option(Config.String("AGENT_MAIL_ROOT")))
+        const envBox = nonEmpty(yield* Config.option(Config.String("AGENT_MAIL_BOX")))
+        const pollMs = yield* Config.withDefault(Config.Int("AGENT_MAIL_POLL_MS"), 500)
+        const project = Option.getOrElse(yield* findProjectFile(host.cwd), () => ({ root: Option.none(), box: Option.none() }))
+        const named: ReadonlyArray<readonly [Option.Option<string>, "flag" | "env" | "file"]> = [
+          [nonEmpty(overrides.root ?? Option.none()), "flag"],
+          [envRoot, "env"],
+          [project.root, "file"]
+        ]
+        const [root, rootSource] = Arr.findFirst(named, ([r]) => Option.isSome(r)).pipe(
+          Option.flatMap(([r, source]) => Option.map(r, (value) => [value, source] as const)),
+          Option.getOrElse(() => [path.join(host.home, ".agent-mail"), "default"] as const)
+        )
         return MailConfig.of({
           root: path.resolve(root),
           box: nonEmpty(overrides.box ?? Option.none()).pipe(
-            Option.orElse(() => nonEmpty(envBox)),
-            Option.orElse(() => Option.fromNullishOr(projectFile?.box))
+            Option.orElse(() => envBox),
+            Option.orElse(() => project.box)
           ),
           pollInterval: Duration.millis(pollMs),
           rootSource
@@ -123,7 +130,7 @@ const decodeBox = Schema.decodeUnknownEffect(BoxName)
 const READ_DIR = "read"
 const EXPIRED_DIR = "expired"
 const MESSAGE_EXT = ".md"
-const STALE_CLAIM_MS = 30_000
+const STALE_CLAIM = Duration.seconds(30)
 
 const isAlreadyExists = (error: PlatformError.PlatformError) =>
   error.reason._tag === "AlreadyExists"
@@ -131,25 +138,18 @@ const isAlreadyExists = (error: PlatformError.PlatformError) =>
 const isTransient = (error: PlatformError.PlatformError) =>
   error.reason._tag === "PermissionDenied" || error.reason._tag === "Busy"
 
-let counter = 0
-const pad = (n: number, width = 2) => String(n).padStart(width, "0")
-/** Sortable, unique file stem: UTC time to the millisecond, a per-process counter, random bytes, sender. */
-const makeId = (now: DateTime.Utc, from: string) => {
-  const d = DateTime.toDateUtc(now)
-  const stamp = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}T` +
-    `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}${pad(d.getUTCMilliseconds(), 3)}Z`
-  counter = (counter + 1) % 1296
-  return `${stamp}-${counter.toString(36).padStart(2, "0")}${randomBytes(3).toString("hex")}-${from}`
-}
+const pad = (n: number, width = 2) => Str.padStart(width, "0")(String(n))
 
 /** "10m" / "2h" / "30s" / "1d" from now, or an ISO 8601 date as given. */
-export const resolveExpires = (value: string, nowMs: number): string | undefined => {
-  const m = /^(\d+)\s*(s|m|h|d)$/.exec(value.trim())
-  if (m) {
-    const unit = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 }[m[2] as "s" | "m" | "h" | "d"]
-    return new Date(nowMs + Number(m[1]) * unit).toISOString()
-  }
-  return Number.isFinite(Date.parse(value)) ? value : undefined
+export const resolveExpires = (value: string, now: DateTime.Utc): Option.Option<string> => {
+  const units = { s: "seconds", m: "minutes", h: "hours", d: "days" } as const
+  return Option.fromNullishOr(/^(\d+)\s*([smhd])$/.exec(Str.trim(value))).pipe(
+    Option.flatMap((m) => Option.all([Option.fromNullishOr(m[1]), Option.fromNullishOr(m[2])])),
+    Option.map(([n, unit]) =>
+      DateTime.formatIso(DateTime.add(now, { [units[unit as keyof typeof units]]: Number(n) }))
+    ),
+    Option.orElse(() => Option.as(DateTime.make(value), value))
+  )
 }
 
 /**
@@ -188,9 +188,21 @@ export class Mailbox extends Context.Service<Mailbox, {
       const config = yield* MailConfig
       const fs = yield* FileSystem.FileSystem
       const path = yield* Path.Path
+      const digest = yield* Digest.Digest
+      const counter = yield* Ref.make(0)
 
       const fail = (message: string) => (error: unknown) =>
         new MailError({ message: `${message}: ${error instanceof Error ? error.message : String(error)}` })
+
+      /** Sortable, unique file stem: UTC time to the millisecond, a per-instance counter, random hex, sender. */
+      const makeId = Effect.fnUntraced(function*(now: DateTime.Utc, from: string) {
+        const d = DateTime.toDateUtc(now)
+        const stamp = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}T` +
+          `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}${pad(d.getUTCMilliseconds(), 3)}Z`
+        const n = yield* Ref.modify(counter, (c) => [c, (c + 1) % 1296] as const)
+        const random = yield* Random.nextIntBetween(0, 0xffffff)
+        return `${stamp}-${Str.padStart(2, "0")(n.toString(36))}${Str.padStart(6, "0")(random.toString(16))}-${from}`
+      })
 
       /**
        * rename, retried briefly on Windows sharing errors: a virus scanner or indexer that opens a new file
@@ -201,13 +213,11 @@ export class Mailbox extends Context.Service<Mailbox, {
           Effect.retry({ while: isTransient, times: 12, schedule: Schedule.exponential("5 millis", 1.6) })
         )
 
-      const writeAtomic = (file: string, content: string) => {
-        const temp = file + ".tmp"
-        return fs.writeFileString(temp, content).pipe(
-          Effect.andThen(rename(temp, file)),
+      const writeAtomic = (file: string, content: string) =>
+        fs.writeFileString(file + ".tmp", content).pipe(
+          Effect.andThen(rename(file + ".tmp", file)),
           Effect.mapError(fail(`Cannot write ${file}`))
         )
-      }
 
       const boxDir = Effect.fnUntraced(function*(box: string) {
         const name = yield* decodeBox(box).pipe(Effect.mapError((e) => new MailError({ message: `Bad box name "${box}": ${e.message}` })))
@@ -216,10 +226,11 @@ export class Mailbox extends Context.Service<Mailbox, {
         return { name, dir }
       })
 
-      const pending = Effect.fnUntraced(function*(dir: string) {
-        const entries = yield* fs.readDirectory(dir).pipe(Effect.mapError(fail(`Cannot list ${dir}`)))
-        return entries.filter((f) => f.endsWith(MESSAGE_EXT)).sort()
-      })
+      const pending = (dir: string) =>
+        fs.readDirectory(dir).pipe(
+          Effect.map((entries) => Arr.sort(Arr.filter(entries, Str.endsWith(MESSAGE_EXT)), Str.Order)),
+          Effect.mapError(fail(`Cannot list ${dir}`))
+        )
 
       const load = Effect.fnUntraced(function*(file: string, box: string) {
         const content = yield* fs.readFileString(file).pipe(Effect.mapError(fail(`Cannot read ${file}`)))
@@ -228,14 +239,17 @@ export class Mailbox extends Context.Service<Mailbox, {
         )
       })
 
+      const exists = (file: string) => fs.exists(file).pipe(Effect.orElseSucceed(() => true))
+
       /** Loads an unread message, or none if another reader filed it between the listing and the read. */
       const loadUnread = (dir: string, file: string, box: string) =>
         load(path.join(dir, file), box).pipe(
           Effect.map(Option.some),
-          Effect.catch((e) => fs.exists(path.join(dir, file)).pipe(
-            Effect.orElseSucceed(() => true),
-            Effect.flatMap((exists) => exists ? Effect.fail(e) : Effect.succeed(Option.none<Message>()))
-          ))
+          Effect.catch((e) =>
+            exists(path.join(dir, file)).pipe(
+              Effect.flatMap((still) => still ? Effect.fail(e) : Effect.succeed(Option.none<Message>()))
+            )
+          )
         )
 
       const self = Option.match(config.box, {
@@ -246,7 +260,8 @@ export class Mailbox extends Context.Service<Mailbox, {
       const attachment = Effect.fnUntraced(function*(file: string) {
         const absolute = path.resolve(file)
         const bytes = yield* fs.readFile(absolute).pipe(Effect.mapError(fail(`Cannot attach ${absolute}`)))
-        return { path: absolute, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") } satisfies Attachment
+        const sha256 = yield* digest.digestHex(Digest.sha256, bytes)
+        return { path: absolute, size: bytes.length, sha256 } satisfies Attachment
       })
 
       /** Writes a message file into one box (temp + rename). Skips a box that already holds this id. */
@@ -259,28 +274,40 @@ export class Mailbox extends Context.Service<Mailbox, {
 
       const send = Effect.fn("Mailbox.send")(function*(options: SendOptions) {
         const from = yield* decodeBox(options.from).pipe(Effect.mapError((e) => new MailError({ message: `Bad sender "${options.from}": ${e.message}` })))
-        const to = typeof options.to === "string" ? [options.to] : [...options.to]
-        if (to.length === 0) return yield* new MailError({ message: "send needs at least one recipient" })
+        const to = typeof options.to === "string" ? [options.to] : options.to
+        if (!Arr.isReadonlyArrayNonEmpty(to)) return yield* new MailError({ message: "send needs at least one recipient" })
         const now = yield* DateTime.now
-        const nowMs = DateTime.toEpochMillis(now)
-        let expires: string | undefined
-        if (options.expires !== undefined) {
-          expires = resolveExpires(options.expires, nowMs)
-          if (expires === undefined) return yield* new MailError({ message: `Bad expires "${options.expires}": use ISO 8601 or 30s/10m/2h/1d` })
+        const expires = options.expires === undefined
+          ? Option.none<string>()
+          : Option.some(yield* Effect.fromOption(resolveExpires(options.expires, now)).pipe(
+            Effect.mapError(() => new MailError({ message: `Bad expires "${options.expires}": use ISO 8601 or 30s/10m/2h/1d` }))
+          ))
+        const attach = options.attach !== undefined && Arr.isReadonlyArrayNonEmpty(options.attach)
+          ? Option.some(yield* Effect.forEach(options.attach, attachment))
+          : Option.none<ReadonlyArray<Attachment>>()
+        const optionalFields: Readonly<Record<string, Option.Option<unknown>>> = {
+          cc: Option.filter(Option.fromNullishOr(options.cc), Arr.isReadonlyArrayNonEmpty),
+          subject: Option.fromNullishOr(options.subject),
+          thread: Option.fromNullishOr(options.thread),
+          in_reply_to: Option.fromNullishOr(options.in_reply_to),
+          references: Option.fromNullishOr(options.references),
+          reply_to: Option.fromNullishOr(options.reply_to),
+          priority: Option.fromNullishOr(options.priority),
+          kind: Option.fromNullishOr(options.kind),
+          receipt: Option.fromNullishOr(options.receipt),
+          expires,
+          attach,
+          origin: Option.fromNullishOr(options.origin)
         }
-        const attach = options.attach && options.attach.length > 0 ? yield* Effect.forEach(options.attach, attachment) : undefined
-        const fields: Record<string, unknown> = {
-          id: makeId(now, from),
+        const optional = Record.getSomes(optionalFields)
+        const message = yield* Schema.decodeUnknownEffect(Message)({
+          id: yield* makeId(now, from),
           from,
           to,
           at: DateTime.formatIso(now),
-          text: options.text
-        }
-        const optional = { ...options, expires, attach, cc: options.cc && options.cc.length > 0 ? options.cc : undefined }
-        for (const key of ["cc", "subject", "thread", "in_reply_to", "references", "reply_to", "priority", "kind", "receipt", "expires", "attach", "origin"] as const) {
-          if (optional[key] !== undefined) fields[key] = optional[key]
-        }
-        const message = yield* Schema.decodeUnknownEffect(Message)(fields).pipe(Effect.mapError((e) => new MailError({ message: e.message })))
+          text: options.text,
+          ...optional
+        }).pipe(Effect.mapError((e) => new MailError({ message: e.message })))
         yield* Effect.forEach(recipients(message), (box) => deliver(message, box), { discard: true })
         return message
       })
@@ -289,8 +316,8 @@ export class Mailbox extends Context.Service<Mailbox, {
         const { dir, name } = yield* boxDir(box)
         const files = yield* pending(dir)
         const loaded = Arr.getSomes(yield* Effect.forEach(files, (f) => loadUnread(dir, f, name)))
-        const now = Date.now()
-        return loaded.filter((m) => !isExpired(m, now))
+        const now = yield* DateTime.now
+        return Arr.filter(loaded, (m) => !isExpired(m, now))
       })
 
       /**
@@ -307,12 +334,26 @@ export class Mailbox extends Context.Service<Mailbox, {
 
       /** A placeholder left by a reader that died between its two steps: empty, old, and the message still there. */
       const isStale = (to: string) =>
-        fs.stat(to).pipe(
-          Effect.map((info) =>
+        Effect.all([fs.stat(to), Clock.currentTimeMillis]).pipe(
+          Effect.map(([info, now]) =>
             Number(info.size) === 0 &&
-            Option.match(info.mtime, { onNone: () => false, onSome: (t) => Date.now() - t.getTime() > STALE_CLAIM_MS })
+            Option.match(info.mtime, { onNone: () => false, onSome: (t) => now - t.getTime() > Duration.toMillis(STALE_CLAIM) })
           ),
           Effect.orElseSucceed(() => false)
+        )
+
+      /** Wins the placeholder, taking over a stale one whose message is still waiting. */
+      const winPlaceholder = (from: string, to: string) =>
+        placeholder(to).pipe(
+          Effect.flatMap((won) =>
+            won
+              ? Effect.succeed(true)
+              : Effect.all([isStale(to), fs.exists(from).pipe(Effect.orElseSucceed(() => false))]).pipe(
+                Effect.flatMap(([stale, waiting]) =>
+                  stale && waiting ? fs.remove(to).pipe(Effect.ignore, Effect.andThen(placeholder(to))) : Effect.succeed(false)
+                )
+              )
+          )
         )
 
       /** Moves an unread message into a sub-folder of the box; true if this caller won it. */
@@ -320,22 +361,14 @@ export class Mailbox extends Context.Service<Mailbox, {
         const from = path.join(dir, file)
         yield* fs.makeDirectory(path.join(dir, folder), { recursive: true }).pipe(Effect.mapError(fail(`Cannot create ${folder}`)))
         const to = path.join(dir, folder, file)
-        let won = yield* placeholder(to)
-        if (!won && (yield* isStale(to)) && (yield* fs.exists(from).pipe(Effect.orElseSucceed(() => false)))) {
-          yield* fs.remove(to).pipe(Effect.ignore)
-          won = yield* placeholder(to)
-        }
-        if (!won) return false
+        if (!(yield* winPlaceholder(from, to))) return false
         return yield* rename(from, to).pipe(
           Effect.as(true),
           Effect.catch((error) =>
             // The source is gone (taken by a reader that does not use placeholders): drop ours and skip.
-            fs.exists(from).pipe(
-              Effect.orElseSucceed(() => true),
-              Effect.flatMap((exists) =>
-                exists
-                  ? Effect.fail(fail(`Cannot file ${from}`)(error))
-                  : fs.remove(to).pipe(Effect.ignore, Effect.as(false))
+            exists(from).pipe(
+              Effect.flatMap((still) =>
+                still ? Effect.fail(fail(`Cannot file ${from}`)(error)) : fs.remove(to).pipe(Effect.ignore, Effect.as(false))
               )
             )
           )
@@ -350,7 +383,7 @@ export class Mailbox extends Context.Service<Mailbox, {
           kind: "ack",
           in_reply_to: message.id,
           references: [...(message.references ?? []), message.id],
-          ...(message.thread === undefined ? {} : { thread: message.thread }),
+          thread: message.thread,
           subject: `Read: ${subjectOf(message)}`,
           text: `read by ${reader} at ${readAt}`
         }).pipe(Effect.ignore)
@@ -358,7 +391,8 @@ export class Mailbox extends Context.Service<Mailbox, {
       const claim = Effect.fnUntraced(function*(dir: string, file: string, box: string) {
         const unread = yield* loadUnread(dir, file, box)
         if (Option.isNone(unread)) return Option.none<Message>()
-        if (isExpired(unread.value, Date.now())) {
+        const now = yield* DateTime.now
+        if (isExpired(unread.value, now)) {
           // Stale grants are filed unread, flagged by the folder they land in.
           yield* claimInto(dir, file, EXPIRED_DIR)
           return Option.none<Message>()
@@ -366,7 +400,7 @@ export class Mailbox extends Context.Service<Mailbox, {
         if (!(yield* claimInto(dir, file, READ_DIR))) return Option.none<Message>()
         const filed = path.join(dir, READ_DIR, file)
         const original = yield* load(filed, box)
-        const readAt = DateTime.formatIso(yield* DateTime.now)
+        const readAt = DateTime.formatIso(now)
         const message = new Message({ ...original, read_at: readAt })
         yield* writeAtomic(filed, render(message))
         if (message.receipt === "read" && message.from !== box) yield* sendReceipt(message, box, readAt)
@@ -376,32 +410,32 @@ export class Mailbox extends Context.Service<Mailbox, {
       const read = Effect.fn("Mailbox.read")(function*(box: string) {
         const { dir, name } = yield* boxDir(box)
         const files = yield* pending(dir)
-        const claimed = yield* Effect.forEach(files, (f) => claim(dir, f, name))
-        return Arr.getSomes(claimed)
+        return Arr.getSomes(yield* Effect.forEach(files, (f) => claim(dir, f, name)))
+      })
+
+      const boxInfo = Effect.fnUntraced(function*(name: string) {
+        if (Option.isNone(Schema.decodeUnknownOption(BoxName)(name))) return Option.none<BoxInfo>()
+        const dir = path.join(config.root, name)
+        const info = yield* fs.stat(dir).pipe(Effect.option)
+        if (Option.isNone(info) || info.value.type !== "Directory") return Option.none<BoxInfo>()
+        const files = yield* pending(dir)
+        const expired = yield* pending(path.join(dir, EXPIRED_DIR)).pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>))
+        const oldest = yield* Option.match(Arr.head(files), {
+          onNone: () => Effect.succeed(Option.none<Date>()),
+          onSome: (first) => fs.stat(path.join(dir, first)).pipe(Effect.map((i) => i.mtime), Effect.orElseSucceed(() => Option.none<Date>()))
+        })
+        return Option.some<BoxInfo>({
+          box: name,
+          unread: files.length,
+          ...(Option.isSome(oldest) ? { oldestUnreadAt: oldest.value.getTime() } : {}),
+          ...(Arr.isReadonlyArrayNonEmpty(expired) ? { expired: expired.length } : {})
+        })
       })
 
       const listBoxes = Effect.gen(function*() {
         yield* fs.makeDirectory(config.root, { recursive: true }).pipe(Effect.mapError(fail(`Cannot create ${config.root}`)))
         const names = yield* fs.readDirectory(config.root).pipe(Effect.mapError(fail(`Cannot list ${config.root}`)))
-        const boxes = yield* Effect.forEach(names.sort(), (name) =>
-          Effect.gen(function*() {
-            if (Option.isNone(Schema.decodeUnknownOption(BoxName)(name))) return Option.none<BoxInfo>()
-            const dir = path.join(config.root, name)
-            const info = yield* fs.stat(dir).pipe(Effect.option)
-            if (Option.isNone(info) || info.value.type !== "Directory") return Option.none<BoxInfo>()
-            const files = yield* pending(dir)
-            const expired = yield* pending(path.join(dir, EXPIRED_DIR)).pipe(Effect.orElseSucceed(() => [] as Array<string>))
-            const oldest = files.length === 0
-              ? Option.none<Date>()
-              : yield* fs.stat(path.join(dir, files[0]!)).pipe(Effect.map((i) => i.mtime), Effect.orElseSucceed(() => Option.none<Date>()))
-            return Option.some<BoxInfo>({
-              box: name,
-              unread: files.length,
-              ...(Option.isSome(oldest) ? { oldestUnreadAt: oldest.value.getTime() } : {}),
-              ...(expired.length > 0 ? { expired: expired.length } : {})
-            })
-          }))
-        return Arr.getSomes(boxes)
+        return Arr.getSomes(yield* Effect.forEach(Arr.sort(names, Str.Order), boxInfo))
       }).pipe(Effect.withSpan("Mailbox.listBoxes"))
 
       /** Ticks when the box may have changed: on every file event, and on every poll interval regardless. */
@@ -414,27 +448,25 @@ export class Mailbox extends Context.Service<Mailbox, {
       const wait = Effect.fn("Mailbox.wait")(function*(box: string, timeout: Duration.Input) {
         const { dir } = yield* boxDir(box)
         const first = yield* read(box)
-        if (first.length > 0) return first
+        if (Arr.isReadonlyArrayNonEmpty(first)) return first
         const next = yield* signals(dir).pipe(
           Stream.mapEffect(() => read(box)),
-          Stream.filter((messages) => messages.length > 0),
+          Stream.filter(Arr.isReadonlyArrayNonEmpty),
           Stream.runHead,
           Effect.timeoutOption(timeout)
         )
-        return Option.getOrElse(Option.flatten(next), () => [] as ReadonlyArray<Message>)
+        return Option.getOrElse(Option.flatten(next), (): ReadonlyArray<Message> => [])
       })
 
       const tail = (box: string, options?: { readonly keep?: boolean }) =>
         Stream.unwrap(Effect.gen(function*() {
           const { dir } = yield* boxDir(box)
-          const seen = yield* Ref.make(new Set<string>())
+          const seen = yield* Ref.make<ReadonlySet<string>>(new Set())
           const fetch = options?.keep
             ? peek(box).pipe(Effect.flatMap((messages) =>
               Ref.modify(seen, (s) => {
-                const fresh = messages.filter((m) => !s.has(m.id))
-                const next = new Set(s)
-                for (const m of fresh) next.add(m.id)
-                return [fresh, next] as const
+                const fresh = Arr.filter(messages, (m) => !s.has(m.id))
+                return [fresh, new Set([...s, ...Arr.map(fresh, (m) => m.id)])] as const
               })
             ))
             : read(box)
@@ -446,27 +478,22 @@ export class Mailbox extends Context.Service<Mailbox, {
 
       const claimIds = Effect.fn("Mailbox.claim")(function*(box: string, ids: ReadonlyArray<string>) {
         const { dir, name } = yield* boxDir(box)
-        const claimed = yield* Effect.forEach([...ids].sort(), (id) => claim(dir, id + MESSAGE_EXT, name))
-        return Arr.getSomes(claimed)
+        return Arr.getSomes(yield* Effect.forEach(Arr.sort(ids, Str.Order), (id) => claim(dir, id + MESSAGE_EXT, name)))
       })
 
       const history = Effect.fn("Mailbox.history")(function*(box: string, n: number) {
         const { dir, name } = yield* boxDir(box)
         const readDir = path.join(dir, READ_DIR)
-        const files = (yield* pending(readDir)).slice(-Math.max(n, 0))
-        const loaded = yield* Effect.forEach(files, (f) => load(path.join(readDir, f), name).pipe(Effect.option))
+        const files = Arr.takeRight(yield* pending(readDir), Math.max(n, 0))
         // Empty placeholders (a claim in progress) don't parse and are skipped.
-        return Arr.getSomes(loaded)
+        return Arr.getSomes(yield* Effect.forEach(files, (f) => load(path.join(readDir, f), name).pipe(Effect.option)))
       })
 
       const find = Effect.fn("Mailbox.find")(function*(box: string, id: string) {
         const { dir, name } = yield* boxDir(box)
-        for (const folder of ["", READ_DIR, EXPIRED_DIR]) {
-          const file = path.join(dir, folder, id + MESSAGE_EXT)
-          const found = yield* load(file, name).pipe(Effect.option)
-          if (Option.isSome(found)) return found
-        }
-        return Option.none<Message>()
+        const found = yield* Effect.forEach(["", READ_DIR, EXPIRED_DIR], (folder) =>
+          load(path.join(dir, folder, id + MESSAGE_EXT), name).pipe(Effect.option))
+        return Option.firstSomeOf(found)
       })
 
       const forward = Effect.fn("Mailbox.forward")(function*(options: { readonly box: string; readonly id: string; readonly to: ReadonlyArray<string>; readonly by: string }) {

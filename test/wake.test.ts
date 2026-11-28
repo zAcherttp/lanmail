@@ -2,15 +2,16 @@ import { assert, describe, it } from "@effect/vitest"
 import { NodeServices } from "@effect/platform-node"
 import { Effect, Exit, FileSystem, Layer, Option, Path, Scope, Stream } from "effect"
 import { MailConfig, Mailbox } from "../src/Mailbox.ts"
+import { platform, toJson } from "./support.ts"
 import { type WakeEvent, type WakeSettings, Presence, WakeConfig, watch } from "../src/Wake.ts"
 
 const fast: Partial<WakeSettings> = { quietMs: 300, burstCapMs: 2000, minGapMs: 600, heartbeatMs: 200, lockExpiryMs: 1000 }
 
 const services = (root: string, settings: Partial<WakeSettings> = fast) => {
-  const mailbox = Mailbox.layer.pipe(Layer.provide(MailConfig.make({ root, pollInterval: 100 })), Layer.provide(NodeServices.layer))
+  const mailbox = Mailbox.layer.pipe(Layer.provide(MailConfig.make({ root, pollInterval: 100 })), Layer.provide(platform))
   const wake = WakeConfig.make(settings)
-  const presence = Presence.layer.pipe(Layer.provide([mailbox, wake, NodeServices.layer]))
-  return Layer.mergeAll(mailbox, wake, presence, NodeServices.layer)
+  const presence = Presence.layer.pipe(Layer.provide([mailbox, wake, platform]))
+  return Layer.mergeAll(mailbox, wake, presence, platform)
 }
 
 const withRoot = <A, E, R>(f: (root: string) => Effect.Effect<A, E, R>) =>
@@ -88,9 +89,9 @@ describe("wake watcher", () => {
         const fs = yield* FileSystem.FileSystem
         const path = yield* Path.Path
         const dir = yield* (yield* Mailbox).boxPath("carol")
-        yield* fs.writeFileString(path.join(dir, ".state"), JSON.stringify({ state: "busy", at: Date.now() - 600_001 }))
+        yield* fs.writeFileString(path.join(dir, ".state"), toJson({ state: "busy", at: Date.now() - 600_001 }))
         assert.isFalse(yield* presence.isBusy("carol"))
-        yield* fs.writeFileString(path.join(dir, ".state"), JSON.stringify({ state: "busy", at: Date.now() }))
+        yield* fs.writeFileString(path.join(dir, ".state"), toJson({ state: "busy", at: Date.now() }))
         assert.isTrue(yield* presence.isBusy("carol"))
       }).pipe(Effect.provide(services(root)), Effect.scoped)
     ))
@@ -206,7 +207,7 @@ describe("wake watcher", () => {
         yield* Scope.close(scope, Exit.void)
         assert.isFalse(yield* fs.exists(lockFile))
         // A lock left by a crashed watcher (old heartbeat) is taken over.
-        yield* fs.writeFileString(lockFile, JSON.stringify({ nonce: "dead", pid: 1, host: "gone", at: Date.now() - 5000 }))
+        yield* fs.writeFileString(lockFile, toJson({ nonce: "dead", pid: 1, host: "gone", at: Date.now() - 5000 }))
         const { events } = yield* startWatcher("bob")
         yield* send("alice", "bob", "after takeover")
         yield* Effect.sleep(700)
@@ -226,7 +227,7 @@ describe("wake watcher", () => {
         const fs = yield* FileSystem.FileSystem
         const path = yield* Path.Path
         const dir = yield* (yield* Mailbox).boxPath("old")
-        yield* fs.writeFileString(path.join(dir, ".state"), JSON.stringify({ state: "idle", at: Date.now() - 600_001 }))
+        yield* fs.writeFileString(path.join(dir, ".state"), toJson({ state: "idle", at: Date.now() - 600_001 }))
         assert.isTrue(Option.isSome(yield* presence.unwatchedWarning("old")))
       }).pipe(Effect.provide(services(root, { ...fast, unwatchedMs: 600_000 })), Effect.scoped)
     ))

@@ -1,7 +1,6 @@
-import { execFileSync } from "node:child_process"
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs"
-import { hostname } from "node:os"
-import { join } from "node:path"
+import { Array as Arr, Clock, Config, Context, Duration, Effect, FileSystem, Layer, Option, Path, Record, Schema, String as Str } from "effect"
+import { ChildProcess, ChildProcessSpawner } from "effect/process"
+import { Host } from "./Host.ts"
 
 /**
  * The origin trace a sender's tool stamps on each message ("origin-<key>" headers). Only facts the tool can see are
@@ -13,93 +12,139 @@ export interface OriginInput {
   readonly via: string
   /** The sender's box folder, for the session record the hooks keep there. */
   readonly boxDir?: string | undefined
-  readonly cwd?: string | undefined
 }
 
 const SESSION_FILE = ".session"
-const SESSION_FRESH_MS = 24 * 3_600_000
+const SESSION_FRESH = Duration.hours(24)
 
-const gitCache = new Map<string, Record<string, string>>()
-const git = (cwd: string, args: Array<string>) => {
-  try {
-    return execFileSync("git", args, { cwd, timeout: 2000, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", windowsHide: true }).trim()
-  } catch {
-    return ""
-  }
+const SessionRecord = Schema.Struct({
+  session: Schema.optional(Schema.String),
+  transcript: Schema.optional(Schema.String),
+  turn: Schema.optional(Schema.Number),
+  at: Schema.Number
+})
+type SessionRecord = typeof SessionRecord.Type
+const SessionJson = Schema.fromJsonString(SessionRecord)
+const decodeSession = Schema.decodeUnknownOption(SessionJson)
+const encodeSession = Schema.encodeSync(SessionJson)
+
+/** The part of a Claude Code hook's stdin JSON that origin cares about. */
+export const HookInput = Schema.Struct({
+  session_id: Schema.optional(Schema.String),
+  transcript_path: Schema.optional(Schema.String),
+  stop_hook_active: Schema.optional(Schema.Boolean)
+})
+export type HookInput = typeof HookInput.Type
+
+const clean = (value: string) => Str.trim(Str.replace(/[\r\n]+/g, " ")(value))
+/** Never record credentials embedded in a remote URL. */
+const stripCredentials = Str.replace(/\/\/[^/@]+@/, "//")
+
+export class Origin extends Context.Service<Origin, {
+  /** The origin-* fields for a message sent now. */
+  readonly trace: (input: OriginInput) => Effect.Effect<Readonly<Record<string, string>>>
+  /** Called by `hook prompt`: remembers the Claude Code session for this box and counts its turns. */
+  readonly recordSession: (boxDir: string, input: HookInput) => Effect.Effect<void>
+  /** The harness running the CLI, from what it exposes in the environment. */
+  readonly cliHarness: Effect.Effect<Option.Option<string>>
+}>()("agent-mail/Origin") {
+  static readonly layer = Layer.effect(
+    Origin,
+    Effect.gen(function*() {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const host = yield* Host
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+
+      const git = (args: ReadonlyArray<string>) =>
+        spawner.string(ChildProcess.make("git", [...args], { cwd: host.cwd })).pipe(
+          Effect.map(Str.trim),
+          Effect.timeoutOption(Duration.seconds(2)),
+          Effect.map(Option.filter(Str.isNonEmpty)),
+          Effect.orElseSucceed(() => Option.none<string>())
+        )
+
+      /** repo (origin remote URL), branch and commit of the working folder, when it is a git checkout; looked up once. */
+      const gitFacts = yield* Effect.cached(Effect.gen(function*() {
+        const commit = yield* git(["rev-parse", "HEAD"])
+        if (Option.isNone(commit)) return {}
+        const [branch, repo] = yield* Effect.all([git(["rev-parse", "--abbrev-ref", "HEAD"]), git(["remote", "get-url", "origin"])])
+        return Record.getSomes({ commit, branch, repo: Option.map(repo, stripCredentials) })
+      }))
+
+      const readSession = (boxDir: string) =>
+        fs.readFileString(path.join(boxDir, SESSION_FILE)).pipe(
+          Effect.map(decodeSession),
+          Effect.orElseSucceed(() => Option.none<SessionRecord>())
+        )
+
+      const recordSession = Effect.fn("Origin.recordSession")(function*(boxDir: string, input: HookInput) {
+        if (input.session_id === undefined && input.transcript_path === undefined) return
+        const previous = yield* readSession(boxDir)
+        const turn = Option.match(previous, {
+          onNone: () => 1,
+          onSome: (p) => p.session === input.session_id && p.turn !== undefined ? p.turn + 1 : 1
+        })
+        const record: SessionRecord = {
+          ...(input.session_id === undefined ? {} : { session: input.session_id }),
+          ...(input.transcript_path === undefined ? {} : { transcript: input.transcript_path }),
+          turn,
+          at: yield* Clock.currentTimeMillis
+        }
+        const file = path.join(boxDir, SESSION_FILE)
+        yield* fs.writeFileString(file + ".tmp", encodeSession(record)).pipe(
+          Effect.andThen(fs.rename(file + ".tmp", file)),
+          Effect.ignore
+        )
+      })
+
+      const envOverride = (key: string) =>
+        Config.option(Config.String(`AGENT_MAIL_ORIGIN_${Str.toUpperCase(key)}`)).pipe(
+          Effect.map((o) => Option.map(Option.filter(o, Str.isNonEmpty), (v) => [key, v] as const)),
+          Effect.orElseSucceed(() => Option.none<readonly [string, string]>())
+        )
+
+      // The environment is fixed for the life of the process: read it once.
+      const overrides = Record.fromEntries(Arr.getSomes(yield* Effect.forEach(["session", "transcript", "turn", "model"], envOverride)))
+
+      const trace = Effect.fn("Origin.trace")(function*(input: OriginInput) {
+        const now = yield* Clock.currentTimeMillis
+        const session = input.boxDir === undefined
+          ? Option.none<SessionRecord>()
+          : Option.filter(yield* readSession(input.boxDir), (s) => now - s.at < Duration.toMillis(SESSION_FRESH))
+        const fromSession = Option.match(session, {
+          onNone: () => ({}),
+          onSome: (s) => Record.getSomes({
+            session: Option.fromNullishOr(s.session),
+            transcript: Option.fromNullishOr(s.transcript),
+            turn: Option.map(Option.fromNullishOr(s.turn), String)
+          })
+        })
+        const origin = {
+          via: input.via,
+          host: host.hostname,
+          pid: String(host.pid),
+          cwd: host.cwd,
+          ...(yield* gitFacts),
+          ...fromSession,
+          ...overrides
+        }
+        return Record.map(origin, clean)
+      })
+
+      const flag = (name: string) =>
+        Config.option(Config.String(name)).pipe(
+          Effect.map(Option.filter(Str.isNonEmpty)),
+          Effect.orElseSucceed(() => Option.none<string>())
+        )
+      const checks: ReadonlyArray<readonly [Option.Option<string>, string]> = [
+        [Option.filter(yield* flag("CLAUDECODE"), (v) => v === "1"), "claude-code"],
+        [yield* flag("CURSOR_TRACE_ID"), "cursor"],
+        [yield* flag("CODEX_SANDBOX"), "codex"]
+      ]
+      const cliHarness = Effect.succeed(Option.map(Arr.findFirst(checks, ([set]) => Option.isSome(set)), ([, name]) => name))
+
+      return Origin.of({ trace, recordSession, cliHarness })
+    })
+  )
 }
-
-/** repo (origin remote URL), branch and commit of the working folder, when it is a git checkout. */
-export const gitOrigin = (cwd: string): Record<string, string> => {
-  const cached = gitCache.get(cwd)
-  if (cached) return cached
-  const info: Record<string, string> = {}
-  const commit = git(cwd, ["rev-parse", "HEAD"])
-  if (commit) {
-    info.commit = commit
-    const branch = git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])
-    if (branch) info.branch = branch
-    const repo = git(cwd, ["remote", "get-url", "origin"])
-    if (repo) info.repo = repo.replace(/\/\/[^/@]+@/, "//") // never record credentials embedded in a URL
-  }
-  gitCache.set(cwd, info)
-  return info
-}
-
-export interface SessionRecord {
-  readonly session?: string
-  readonly transcript?: string
-  readonly turn?: number
-  readonly at: number
-}
-
-/** Called by `hook prompt`: remembers the Claude Code session for this box and counts its turns. */
-export const recordSession = (boxDir: string, input: Record<string, unknown>, now = Date.now()) => {
-  const session = typeof input.session_id === "string" ? input.session_id : undefined
-  const transcript = typeof input.transcript_path === "string" ? input.transcript_path : undefined
-  if (session === undefined && transcript === undefined) return
-  const previous = readSession(boxDir)
-  const turn = previous?.session === session && previous?.turn !== undefined ? previous.turn + 1 : 1
-  const record: SessionRecord = { ...(session ? { session } : {}), ...(transcript ? { transcript } : {}), turn, at: now }
-  const file = join(boxDir, SESSION_FILE)
-  writeFileSync(file + ".tmp", JSON.stringify(record))
-  renameSync(file + ".tmp", file)
-}
-
-export const readSession = (boxDir: string): SessionRecord | undefined => {
-  const file = join(boxDir, SESSION_FILE)
-  if (!existsSync(file)) return undefined
-  try {
-    return JSON.parse(readFileSync(file, "utf8")) as SessionRecord
-  } catch {
-    return undefined
-  }
-}
-
-const clean = (value: string) => value.replace(/[\r\n]+/g, " ").trim()
-
-export const originFor = (input: OriginInput, env: Record<string, string | undefined> = process.env, now = Date.now()) => {
-  const cwd = input.cwd ?? process.cwd()
-  const origin: Record<string, string> = {
-    via: input.via,
-    host: hostname(),
-    pid: String(process.pid),
-    cwd,
-    ...gitOrigin(cwd)
-  }
-  const session = input.boxDir ? readSession(input.boxDir) : undefined
-  if (session && now - session.at < SESSION_FRESH_MS) {
-    if (session.session) origin.session = session.session
-    if (session.transcript) origin.transcript = session.transcript
-    if (session.turn !== undefined) origin.turn = String(session.turn)
-  }
-  for (const key of ["session", "transcript", "turn", "model"]) {
-    const value = env[`AGENT_MAIL_ORIGIN_${key.toUpperCase()}`]
-    if (value) origin[key] = value
-  }
-  for (const key of Object.keys(origin)) origin[key] = clean(origin[key]!)
-  return origin
-}
-
-/** The harness running the CLI, from what it exposes in the environment; "" when unknown. */
-export const cliHarness = (env: Record<string, string | undefined> = process.env) =>
-  env.CLAUDECODE === "1" ? "claude-code" : env.CURSOR_TRACE_ID ? "cursor" : env.CODEX_SANDBOX ? "codex" : ""

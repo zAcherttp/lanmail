@@ -1,22 +1,23 @@
 import { assert, describe, it } from "@effect/vitest"
 import { NodeServices } from "@effect/platform-node"
-import { Effect, FileSystem, Layer, Path } from "effect"
+import { ConfigProvider, DateTime, Effect, FileSystem, Layer, Option, Path } from "effect"
+import { TestClock } from "effect/testing"
 import { createHash } from "node:crypto"
 import { MailConfig, Mailbox, resolveExpires } from "../src/Mailbox.ts"
 import { parse, render, subjectOf } from "../src/Message.ts"
-import { cliHarness, gitOrigin, originFor, recordSession } from "../src/Origin.ts"
+import { Host } from "../src/Host.ts"
+import { Origin } from "../src/Origin.ts"
+import { platform } from "./support.ts"
 
 const mailboxLayer = (root: string) =>
-  Mailbox.layer.pipe(Layer.provide(MailConfig.make({ root, pollInterval: 100 })), Layer.provide(NodeServices.layer))
+  Mailbox.layer.pipe(Layer.provide(MailConfig.make({ root, pollInterval: 100 })), Layer.provide(platform))
 
 const withMailbox = <A, E>(f: (mailbox: Mailbox["Service"], root: string) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>) =>
   Effect.gen(function*() {
     const fs = yield* FileSystem.FileSystem
     const root = yield* fs.makeTempDirectoryScoped({ prefix: "agent-mail-fields-" })
     const mailbox = yield* Effect.provide(
-      Effect.gen(function*() {
-        return yield* Mailbox
-      }),
+      Effect.service(Mailbox),
       mailboxLayer(root)
     )
     return yield* f(mailbox, root)
@@ -100,10 +101,10 @@ describe("message fields", () => {
         const path = yield* Path.Path
         assert.strictEqual((yield* fs.readDirectory(path.join(root, "lane", "expired"))).length, 1)
         assert.strictEqual((yield* mailbox.listBoxes).find((b) => b.box === "lane")!.expired, 1)
-        const now = Date.parse("2026-11-28T00:00:00Z")
-        assert.strictEqual(resolveExpires("10m", now), "2026-11-28T00:10:00.000Z")
-        assert.strictEqual(resolveExpires("2026-12-01T00:00:00Z", now), "2026-12-01T00:00:00Z")
-        assert.isUndefined(resolveExpires("soon", now))
+        const now = DateTime.makeUnsafe("2026-11-28T00:00:00Z")
+        assert.deepStrictEqual(resolveExpires("10m", now), Option.some("2026-11-28T00:10:00.000Z"))
+        assert.deepStrictEqual(resolveExpires("2026-12-01T00:00:00Z", now), Option.some("2026-12-01T00:00:00Z"))
+        assert.isTrue(Option.isNone(resolveExpires("soon", now)))
       })
     ))
 
@@ -164,52 +165,67 @@ describe("message fields", () => {
 })
 
 describe("origin trace", () => {
+  /** Origin over the real git checkout and file system, with a fixed host and the given environment. */
+  const originWith = (env: Record<string, string>) =>
+    Origin.layer.pipe(
+      Layer.provide(Host.layerTest({ cwd: process.cwd() })),
+      Layer.provide(platform),
+      Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env)))
+    )
+  const trace = (input: { readonly via: string; readonly boxDir?: string }, env: Record<string, string> = {}) =>
+    Effect.gen(function*() {
+      return yield* (yield* Origin).trace(input)
+    }).pipe(Effect.provide(originWith(env)))
+
   it.effect("records host, pid, cwd and git facts, nothing guessed", () =>
-    Effect.sync(() => {
-      const o = originFor({ via: "test/1" }, {})
+    Effect.gen(function*() {
+      const o = yield* trace({ via: "test/1" })
       assert.strictEqual(o.via, "test/1")
-      assert.strictEqual(o.pid, String(process.pid))
+      assert.strictEqual(o.host, "test-host")
+      assert.strictEqual(o.pid, "4242")
       assert.strictEqual(o.cwd, process.cwd())
-      assert.isString(o.host)
       assert.isUndefined(o.session)
       assert.isUndefined(o.model)
-      const g = gitOrigin(process.cwd())
-      if (g.commit) assert.match(g.commit, /^[0-9a-f]{40}$/)
+      if (o.commit !== undefined) assert.match(o.commit, /^[0-9a-f]{40}$/)
     }))
 
   it.effect("Claude Code: session, transcript and turn come from the prompt hook's record", () =>
     Effect.gen(function*() {
       const fs = yield* FileSystem.FileSystem
       const dir = yield* fs.makeTempDirectoryScoped({ prefix: "agent-mail-origin-" })
-      recordSession(dir, { session_id: "abc", transcript_path: "C:/t.jsonl" })
-      recordSession(dir, { session_id: "abc", transcript_path: "C:/t.jsonl" })
-      const o = originFor({ via: "claude-code via agent-mail-cli/0.1.0", boxDir: dir }, {})
+      const origin = yield* Effect.provide(Effect.service(Origin), originWith({}))
+      yield* origin.recordSession(dir, { session_id: "abc", transcript_path: "C:/t.jsonl" })
+      yield* origin.recordSession(dir, { session_id: "abc", transcript_path: "C:/t.jsonl" })
+      const o = yield* origin.trace({ via: "claude-code via agent-mail-cli/0.1.0", boxDir: dir })
       assert.strictEqual(o.session, "abc")
       assert.strictEqual(o.transcript, "C:/t.jsonl")
       assert.strictEqual(o.turn, "2")
-      recordSession(dir, { session_id: "new" })
-      assert.strictEqual(originFor({ via: "x", boxDir: dir }, {}).turn, "1", "a new session restarts the count")
-      const stale = originFor({ via: "x", boxDir: dir }, {}, Date.now() + 25 * 3_600_000)
-      assert.isUndefined(stale.session, "an old record is not trusted")
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)))
+      yield* origin.recordSession(dir, { session_id: "new" })
+      assert.strictEqual((yield* origin.trace({ via: "x", boxDir: dir })).turn, "1", "a new session restarts the count")
+      yield* TestClock.adjust("25 hours")
+      assert.isUndefined((yield* origin.trace({ via: "x", boxDir: dir })).session, "an old record is not trusted")
+    }).pipe(Effect.scoped, Effect.provide(platform)))
 
   it.effect("other harnesses: AGENT_MAIL_ORIGIN_* variables, and harness detection from the environment", () =>
-    Effect.sync(() => {
-      const o = originFor({ via: "x" }, { AGENT_MAIL_ORIGIN_SESSION: "cursor-7", AGENT_MAIL_ORIGIN_MODEL: "some-model" })
+    Effect.gen(function*() {
+      const o = yield* trace({ via: "x" }, { AGENT_MAIL_ORIGIN_SESSION: "cursor-7", AGENT_MAIL_ORIGIN_MODEL: "some-model" })
       assert.strictEqual(o.session, "cursor-7")
       assert.strictEqual(o.model, "some-model")
-      assert.strictEqual(cliHarness({ CLAUDECODE: "1" }), "claude-code")
-      assert.strictEqual(cliHarness({ CURSOR_TRACE_ID: "t" }), "cursor")
-      assert.strictEqual(cliHarness({}), "")
+      const harness = (env: Record<string, string>) =>
+        Effect.gen(function*() {
+          return yield* (yield* Origin).cliHarness
+        }).pipe(Effect.provide(originWith(env)))
+      assert.deepStrictEqual(yield* harness({ CLAUDECODE: "1" }), Option.some("claude-code"))
+      assert.deepStrictEqual(yield* harness({ CURSOR_TRACE_ID: "t" }), Option.some("cursor"))
+      assert.deepStrictEqual(yield* harness({}), Option.none())
     }))
 
-  it.effect("header values are single-line and URLs drop embedded credentials", () =>
+  it.effect("header values are single-line and parse back from origin-* headers", () =>
     Effect.gen(function*() {
-      const o = originFor({ via: "a\nb" }, { AGENT_MAIL_ORIGIN_TURN: "1\r\n2" })
+      const o = yield* trace({ via: "a\nb" }, { AGENT_MAIL_ORIGIN_TURN: "1\r\n2" })
       assert.strictEqual(o.via, "a b")
       assert.strictEqual(o.turn, "1 2")
       const m = yield* parse("from: a\nat: now\norigin-repo: https://github.com/x/y\n\nt", { id: "i", to: "b" })
       assert.deepStrictEqual(m.origin, { repo: "https://github.com/x/y" })
     }))
 })
-

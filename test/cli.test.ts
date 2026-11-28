@@ -134,7 +134,7 @@ describe("CLI", () => {
       expect((await response(1)).result.serverInfo.name).toBe("agent-mail")
       send({ method: "notifications/initialized", params: {} })
       send({ id: 2, method: "tools/list", params: {} })
-      expect((await response(2)).result.tools.map((t: any) => t.name).sort()).toEqual(["forward", "history", "list_boxes", "peek", "read", "reply", "send", "wait"])
+      expect((await response(2)).result.tools.map((t: any) => t.name).sort()).toEqual(["forward", "history", "list_boxes", "peek", "read", "reply", "send", "show", "wait"])
       send({ id: 3, method: "tools/call", params: { name: "send", arguments: { to: "mcp-user", text: "note to self" } } })
       expect((await response(3)).result.isError).toBeFalsy()
       send({ id: 4, method: "tools/call", params: { name: "wait", arguments: { timeout_seconds: 5 } } })

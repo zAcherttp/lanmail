@@ -13,15 +13,29 @@
     "LICENSE"
   ],
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
   },
-  "keywords": ["mcp", "agents", "mailbox", "effect", "claude-code", "cli"],
+  "keywords": [
+    "mcp",
+    "agents",
+    "mailbox",
+    "effect",
+    "claude-code",
+    "cli"
+  ],
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
+    "effect-gate": "node scripts/effect-gate.ts",
+    "check": "tsc --noEmit && node scripts/effect-gate.ts && vitest run",
+    "prepare": "effect-language-service patch",
+    "prepublishOnly": "pnpm check",
     "test": "vitest run",
     "prepack": "pnpm build"
   },
@@ -30,9 +44,10 @@
     "effect": "^4.1.7"
   },
   "devDependencies": {
+    "@effect/language-service": "^0.87.5",
     "@effect/vitest": "^4.1.7",
     "@types/node": "^26.6.11",
-    "typescript": "^7.0.2",
+    "typescript": "^6.0.3",
     "vitest": "^4.1.12"
   }
 }

@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect"
+import { Array as Arr, DateTime, Effect, Match, Option, Record, Schema, String as Str } from "effect"
 
 /** A box name: a stable mailbox identity such as "bob" or "agent-mail". Safe as a folder name on every OS. */
 export const BoxName = Schema.String.pipe(
@@ -55,15 +55,21 @@ export class Message extends Schema.Class<Message>("agent-mail/Message")({
 export const isUrgent = (message: Message) => message.priority === "urgent"
 export const isAck = (message: Message) => message.kind === "ack"
 /** Every box that gets a copy. */
-export const recipients = (message: Message): ReadonlyArray<string> => [...new Set([...message.to, ...(message.cc ?? [])])]
+export const recipients = (message: Message): ReadonlyArray<string> =>
+  Arr.dedupe([...message.to, ...(message.cc ?? [])])
 /** The subject, or the text's first non-empty line. */
 export const subjectOf = (message: Message): string =>
-  message.subject ?? (message.text.split("\n").find((l) => l.trim().length > 0) ?? "").trim().slice(0, 120)
-export const isExpired = (message: Message, nowMs: number): boolean => {
-  if (message.expires === undefined) return false
-  const t = Date.parse(message.expires)
-  return Number.isFinite(t) && t <= nowMs
-}
+  Option.fromNullishOr(message.subject).pipe(
+    Option.orElse(() => Arr.findFirst(Str.split(message.text, "\n"), (l) => Str.isNonEmpty(Str.trim(l)))),
+    Option.map((s) => Str.trim(s).slice(0, 120)),
+    Option.getOrElse(() => "")
+  )
+/** Whether `expires` has passed at `now`. An unparseable date never expires. */
+export const isExpired = (message: Message, now: DateTime.Utc): boolean =>
+  Option.fromNullishOr(message.expires).pipe(
+    Option.flatMap((iso) => DateTime.make(iso)),
+    Option.match({ onNone: () => false, onSome: (t) => DateTime.isLessThanOrEqualTo(t, now) })
+  )
 
 export class MessageParseError extends Schema.TaggedError<MessageParseError>()("MessageParseError", {
   file: Schema.String,
@@ -72,7 +78,11 @@ export class MessageParseError extends Schema.TaggedError<MessageParseError>()("
 
 const decodeMessage = Schema.decodeUnknownEffect(Message)
 
-const list = (boxes: ReadonlyArray<string>) => boxes.join(", ")
+const list = (boxes: ReadonlyArray<string>) => Arr.join(boxes, ", ")
+const header = (key: string, value: string | undefined): ReadonlyArray<string> =>
+  value === undefined ? [] : [`${key}: ${value}`]
+const nonEmptyJoin = (values: ReadonlyArray<string> | undefined, separator: string) =>
+  values !== undefined && Arr.isReadonlyArrayNonEmpty(values) ? Arr.join(values, separator) : undefined
 
 /**
  * Renders a message as its on-disk form: "key: value" header lines, one blank line, then the text.
@@ -87,68 +97,116 @@ const list = (boxes: ReadonlyArray<string>) => boxes.join(", ")
  *   Hello.
  */
 export const render = (message: Message): string => {
-  const opt = (key: string, value: string | undefined) => (value === undefined ? [] : [`${key}: ${value}`])
-  const header = [
-    `id: ${message.id}`,
-    `from: ${message.from}`,
-    `to: ${list(message.to)}`,
-    ...opt("cc", message.cc && message.cc.length > 0 ? list(message.cc) : undefined),
-    `at: ${message.at}`,
-    ...opt("subject", message.subject),
-    ...opt("thread", message.thread),
-    ...opt("in_reply_to", message.in_reply_to),
-    ...opt("references", message.references && message.references.length > 0 ? message.references.join(" ") : undefined),
-    ...opt("reply_to", message.reply_to),
-    ...opt("priority", message.priority),
-    ...opt("kind", message.kind),
-    ...opt("receipt", message.receipt),
-    ...opt("expires", message.expires),
-    ...(message.attach ?? []).map((a) => `attach: ${a.sha256} ${a.size} ${a.path}`),
-    ...(message.received ?? []).map((r) => `received: ${r}`),
-    ...opt("read_at", message.read_at),
-    ...Object.entries(message.origin ?? {}).map(([k, v]) => `origin-${k}: ${v}`)
+  const lines = [
+    ...header("id", message.id),
+    ...header("from", message.from),
+    ...header("to", list(message.to)),
+    ...header("cc", nonEmptyJoin(message.cc, ", ")),
+    ...header("at", message.at),
+    ...header("subject", message.subject),
+    ...header("thread", message.thread),
+    ...header("in_reply_to", message.in_reply_to),
+    ...header("references", nonEmptyJoin(message.references, " ")),
+    ...header("reply_to", message.reply_to),
+    ...header("priority", message.priority),
+    ...header("kind", message.kind),
+    ...header("receipt", message.receipt),
+    ...header("expires", message.expires),
+    ...Arr.map(message.attach ?? [], (a) => `attach: ${a.sha256} ${a.size} ${a.path}`),
+    ...Arr.map(message.received ?? [], (r) => `received: ${r}`),
+    ...header("read_at", message.read_at),
+    ...Arr.map(Record.toEntries(message.origin ?? {}), ([k, v]) => `origin-${k}: ${v}`)
   ]
-  return `${header.join("\n")}\n\n${message.text}\n`
+  return `${Arr.join(lines, "\n")}\n\n${message.text}\n`
 }
 
-const BOM = 0xfeff
-const SINGLE = new Set(["id", "from", "at", "subject", "thread", "in_reply_to", "reply_to", "priority", "kind", "receipt", "expires", "read_at"])
-const splitList = (value: string) => value.split(",").map((s) => s.trim()).filter((s) => s.length > 0)
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+const SINGLE: ReadonlySet<string> = new Set([
+  "id", "from", "at", "subject", "thread", "in_reply_to", "reply_to", "priority", "kind", "receipt", "expires", "read_at"
+])
+const splitList = (value: string) => Arr.filter(Arr.map(Str.split(value, ","), Str.trim), Str.isNonEmpty)
+
+/** "attach: <sha256> <size> <path>"; the path may contain spaces. */
+const attachPattern = /^(\S+)\s+(\d+)\s+(.+)$/
+const AttachFields = Schema.Struct({ sha256: Schema.String, size: Schema.NumberFromString, path: Schema.String })
+const decodeAttach = (value: string) =>
+  Option.fromNullishOr(attachPattern.exec(value)).pipe(
+    Effect.fromOption,
+    Effect.flatMap((m) => Schema.decodeUnknownEffect(AttachFields)({ sha256: m[1], size: m[2], path: m[3] }))
+  )
+
+interface Header {
+  readonly fields: Readonly<Record<string, unknown>>
+  readonly attach: ReadonlyArray<Attachment>
+  readonly received: ReadonlyArray<string>
+  readonly origin: Readonly<Record<string, string>>
+}
+
+interface Defaults {
+  readonly id: string
+  readonly to: string
+}
+
+const badLine = (file: string, line: string) =>
+  new MessageParseError({ file, message: `Bad header line: ${JSON.stringify(line)}` })
+
+const splitHeader = (file: string) => (line: string) =>
+  Str.indexOf(":")(line).pipe(
+    Option.filter((i) => i > 0),
+    Option.map((i) => [Str.trim(line.slice(0, i)), Str.trim(line.slice(i + 1))] as const),
+    Effect.fromOption,
+    Effect.mapError(() => badLine(file, line))
+  )
+
+const setField = (acc: Header, key: string, value: unknown): Header => ({ ...acc, fields: { ...acc.fields, [key]: value } })
+
+const addLine = (file: string) => (acc: Header, [key, value]: readonly [string, string]): Effect.Effect<Header, MessageParseError> =>
+  Match.value(key).pipe(
+    Match.when((k) => SINGLE.has(k), (k) => Effect.succeed(setField(acc, k, value))),
+    Match.whenOr("to", "cc", (k) => Effect.succeed(setField(acc, k, splitList(value)))),
+    Match.when("references", () => Effect.succeed(setField(acc, "references", Arr.filter(Str.split(value, /\s+/), Str.isNonEmpty)))),
+    Match.when("received", () => Effect.succeed({ ...acc, received: [...acc.received, value] })),
+    Match.when("attach", () =>
+      decodeAttach(value).pipe(
+        Effect.map((a) => ({ ...acc, attach: [...acc.attach, a] })),
+        Effect.mapError(() => badLine(file, `attach: ${value}`))
+      )),
+    Match.when((k) => Str.startsWith("origin-")(k) && k.length > 7, (k) =>
+      Effect.succeed({ ...acc, origin: { ...acc.origin, [k.slice(7)]: value } })),
+    // Unknown header keys are ignored, so newer writers can add fields without breaking older readers.
+    Match.orElse(() => Effect.succeed(acc))
+  )
+
+const parseHeader = Effect.fnUntraced(function*(block: string, defaults: Defaults) {
+  const lines = yield* Effect.forEach(Str.split(block, "\n"), splitHeader(defaults.id))
+  const empty: Header = { fields: { id: defaults.id, to: [defaults.to] }, attach: [], received: [], origin: {} }
+  const h = yield* Effect.reduce(lines, () => empty, addLine(defaults.id))
+  return {
+    ...h.fields,
+    ...(Arr.isReadonlyArrayNonEmpty(h.attach) ? { attach: h.attach } : {}),
+    ...(Arr.isReadonlyArrayNonEmpty(h.received) ? { received: h.received } : {}),
+    ...(Record.isEmptyRecord(h.origin) ? {} : { origin: h.origin })
+  }
+})
+
+/** The UTF-8 byte order mark some Windows editors write at the start of a file. */
+const BOM = String.fromCharCode(0xfeff)
 
 /**
  * Parses a message file. "id" defaults to the file name without ".md" and "to" to the box the file is in,
  * so files written by older tools (only "from" and "at") still parse. Unknown header keys are ignored.
  */
-export const parse = Effect.fnUntraced(function*(content: string, defaults: { readonly id: string; readonly to: string }) {
-  const unBom = content.charCodeAt(0) === BOM ? content.slice(1) : content
-  const normalized = unBom.replace(/\r\n/g, "\n")
-  const split = normalized.indexOf("\n\n")
-  const headerBlock = split === -1 ? normalized.replace(/\n$/, "") : normalized.slice(0, split)
-  const body = split === -1 ? "" : normalized.slice(split + 2)
-  const fields: Record<string, unknown> = { id: defaults.id, to: [defaults.to] }
-  const attach: Array<unknown> = []
-  const received: Array<string> = []
-  const origin: Record<string, string> = {}
-  for (const line of headerBlock.split("\n")) {
-    const colon = line.indexOf(":")
-    if (colon <= 0) {
-      return yield* new MessageParseError({ file: defaults.id, message: `Bad header line: ${JSON.stringify(line)}` })
-    }
-    const key = line.slice(0, colon).trim()
-    const value = line.slice(colon + 1).trim()
-    if (SINGLE.has(key)) fields[key] = value
-    else if (key === "to" || key === "cc") fields[key] = splitList(value)
-    else if (key === "references") fields.references = value.split(/\s+/).filter((s) => s.length > 0)
-    else if (key === "received") received.push(value)
-    else if (key === "attach") {
-      const m = /^(\S+)\s+(\d+)\s+(.+)$/.exec(value)
-      if (m) attach.push({ sha256: m[1], size: Number(m[2]), path: m[3] })
-    } else if (key.startsWith("origin-") && key.length > 7) origin[key.slice(7)] = value
-  }
-  if (attach.length > 0) fields.attach = attach
-  if (received.length > 0) fields.received = received
-  if (Object.keys(origin).length > 0) fields.origin = origin
-  return yield* decodeMessage({ ...fields, text: body.replace(/\n$/, "") }).pipe(
+export const parse = Effect.fnUntraced(function*(content: string, defaults: Defaults) {
+  const normalized = Str.replaceAll("\r\n", "\n")(Str.startsWith(BOM)(content) ? content.slice(1) : content)
+  const [block, body] = Option.match(Str.indexOf("\n\n")(normalized), {
+    onNone: () => [Str.replace(/\n$/, "")(normalized), ""] as const,
+    onSome: (split) => [normalized.slice(0, split), normalized.slice(split + 2)] as const
+  })
+  const fields = yield* parseHeader(block, defaults)
+  return yield* decodeMessage({ ...fields, text: Str.replace(/\n$/, "")(body) }).pipe(
     Effect.mapError((error) => new MessageParseError({ file: defaults.id, message: error.message }))
   )
 })

@@ -5,6 +5,9 @@
     "moduleResolution": "NodeNext",
     "strict": true,
     "exactOptionalPropertyTypes": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
     "noUnusedLocals": true,
     "skipLibCheck": true,
     "declaration": true,
@@ -15,10 +18,32 @@
     "verbatimModuleSyntax": true,
     "types": [
       "node"
+    ],
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "diagnosticSeverity": {
+          "floatingEffect": "error",
+          "missingEffectContext": "error",
+          "missingEffectError": "error",
+          "missingStarInYieldEffectGen": "error",
+          "missingReturnYieldStar": "error",
+          "returnEffectInGen": "error",
+          "runEffectInsideEffect": "error",
+          "tryCatchInEffectGen": "error",
+          "leakingRequirements": "error",
+          "multipleEffectProvide": "error",
+          "genericEffectServices": "error",
+          "unnecessaryEffectGen": "error",
+          "preferSchemaOverJson": "error",
+          "schemaSyncInEffect": "error"
+        }
+      }
     ]
   },
   "include": [
     "src",
-    "test"
+    "test",
+    "scripts"
   ]
 }
